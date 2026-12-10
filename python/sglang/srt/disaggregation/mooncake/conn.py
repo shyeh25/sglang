@@ -4,7 +4,6 @@ import concurrent.futures
 import dataclasses
 import logging
 import os
-import sys
 import threading
 import time
 from collections import defaultdict
@@ -267,33 +266,8 @@ def _xfer_eqtp_on() -> bool:
     return _XFER_EQTP_ENV and not (_XFER_CTL and os.path.exists(os.path.join(_XFER_CTL, "eqtp_off")))
 
 
-# XFER-2: intake fixes, each env-defaulted and runtime-switchable for A/B with files
-# $XFER2_CTL_DIR/<name>_on | <name>_off (measurement only). Decided once per room where a flip mid-room matters.
-_X2_CTL = os.environ.get("XFER2_CTL_DIR", "")
-_X2_ENV = {
-    "roomshard": os.environ.get("XFER2_ROOM_SHARD", "0") == "1",
-    "jit": os.environ.get("XFER2_JIT_STAGING", "0") == "1",
-    "gprio": os.environ.get("XFER2_GATHER_PRIO", "0") == "1",
-    "nbstream": os.environ.get("XFER2_NB_STREAM", "0") == "1",
-    "swint": os.environ.get("XFER2_SWITCH_INTERVAL", "0") == "1",
-    "ggpu": os.environ.get("XFER2_GATHER_GPU_TIME", "0") == "1",
-}
-# XFER-2 swint: process-wide sys.setswitchinterval while on (the GIL handoff interval, default 5 ms). Transfer workers
-# block in CUDA syncs / mooncake waits that drop the GIL; each re-acquire can wait a full interval while the scheduler
-# thread runs Python (forward launch, batch formation), so each handoff costs up to 5 ms per op.
-_X2_SWINT_S = float(os.environ.get("XFER2_SWITCH_INTERVAL_S", "0.0005"))
-_X2_SWINT_DEFAULT = sys.getswitchinterval()
-_X2_JIT_RSP_WAIT_S = float(os.environ.get("XFER2_JIT_RSP_WAIT_S", "0.02"))
-_X2_JIT_AHEAD = int(os.environ.get("XFER2_JIT_AHEAD", "1"))
-
-
-def _x2_flag(name: str) -> bool:
-    if _X2_CTL:
-        if os.path.exists(os.path.join(_X2_CTL, name + "_on")):
-            return True
-        if os.path.exists(os.path.join(_X2_CTL, name + "_off")):
-            return False
-    return _X2_ENV[name]
+# XFER-2 room shard: queue a room's chunks by bootstrap room, not by the decode session port sum.
+_X2_ROOM_SHARD = os.environ.get("XFER2_ROOM_SHARD", "0") == "1"
 
 
 def _xfer_digest_on() -> bool:
@@ -828,25 +802,6 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             kv_chunk.index_slice.start,
             len(kv_chunk.prefill_kv_indices),
         )
-        if not ready and c_offset == -1 and self.__dict__.get("_x2_jit", {}).get(kv_chunk.room):
-            # XFER-2 JIT: reserve this chunk (+ _X2_JIT_AHEAD) now and wait briefly for STAGING_RSP.
-            _x2t = X2.now()
-            fcp = staging_strategy.full_chunk_pages
-            ps = self.kv_buffer_tensors["page_size"]
-            # Reserve ahead only within the KV already enqueued (index_slice.stop, pages): a fresh prefill's next
-            # chunk is still being computed, and reserving it would pin the FIFO ring for a whole forward.
-            _x2_up = max((chunk_idx + 1) * fcp, min((chunk_idx + 1 + _X2_JIT_AHEAD) * fcp, kv_chunk.index_slice.stop))
-            self._prefetch_staging_reqs(kv_chunk.room, upto_tokens=_x2_up * ps, _x2_from_worker=True)
-            deadline = _x2t + _X2_JIT_RSP_WAIT_S
-            while True:
-                ready, chunk_idx, c_offset, _, _ = staging_strategy.check_ready(
-                    req, kv_chunk.index_slice.start, len(kv_chunk.prefill_kv_indices)
-                )
-                if ready or c_offset != -1 or X2.now() > deadline:
-                    break
-                with self._staging_ctx.watermark_cv:
-                    self._staging_ctx.watermark_cv.wait(0.0005)
-            X2.add("p.jit_rsp_wait", X2.now() - _x2t)
         if not ready:
             from sglang.srt.disaggregation.common.staging_buffer import StagingAllocator
 
@@ -905,9 +860,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             X2.add("p.chunk_ready_send", X2.now() - _x2t)
         return (ret, False)
 
-    def _prefetch_staging_reqs(
-        self, room: int, upto_tokens: Optional[int] = None, _x2_from_worker: bool = False
-    ):
+    def _prefetch_staging_reqs(self, room: int, upto_tokens: Optional[int] = None):
         if not self.enable_staging or self.kv_buffer_tensors is None:
             return
 
@@ -947,35 +900,21 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             needs_staging = decided[room]
         if not needs_staging:
             return
-        # XFER-2 JIT: no up-front reservation at batch formation; the transfer worker reserves each chunk
-        # when it starts on it (_do_staging_transfer), so the D ring holds only chunks being written.
-        jit = self.__dict__.setdefault("_x2_jit", {})
-        if room not in jit:
-            jit[room] = _x2_flag("jit")
-        if jit[room] and not _x2_from_worker:
-            return
 
         from sglang.srt.disaggregation.common.staging_handler import (
             prefetch_staging_reqs,
         )
 
-        # XFER-2: JIT sends STAGING_REQ from the transfer worker threads; the PUSH sockets in prefetch_sockets
-        # are shared and zmq sockets are not thread-safe (interleaved multipart frames crash the D decode
-        # thread: "invalid literal for int(): 'STAGING_REQ'"). Serialize every sender, scheduler included.
-        lk = self.__dict__.get("_x2_pf_lock")
-        if lk is None:
-            lk = self.__dict__.setdefault("_x2_pf_lock", threading.Lock())
-        with lk:
-            prefetch_staging_reqs(
-                room,
-                self.transfer_infos,
-                self.kv_buffer_tensors,
-                get_schedule().chunked_prefill_size,
-                self._staging_ctx.prefetch_requested,
-                self._staging_ctx.prefetch_sockets,
-                requester_pp_rank=self.pp_rank,
-                upto_tokens=upto_tokens,
-            )
+        prefetch_staging_reqs(
+            room,
+            self.transfer_infos,
+            self.kv_buffer_tensors,
+            get_schedule().chunked_prefill_size,
+            self._staging_ctx.prefetch_requested,
+            self._staging_ctx.prefetch_sockets,
+            requester_pp_rank=self.pp_rank,
+            upto_tokens=upto_tokens,
+        )
 
     def send_kvcache_staged(
         self,
@@ -1069,20 +1008,6 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             gather_all_layers_to_staging,
         )
 
-        # XFER-2 gprio: gather on a high-priority stream so its blocks dispatch ahead of queued forward blocks
-        # (A/B knob; each worker owns its staging buffer, so swapping the stream is thread-local).
-        _x2_gp = _x2_flag("gprio")
-        if _x2_gp or getattr(staging_buffer, "_x2_lo", None) is not None:
-            if getattr(staging_buffer, "_x2_lo", None) is None:
-                staging_buffer._x2_lo = staging_buffer.get_gather_stream()
-                staging_buffer._x2_hi = torch.cuda.Stream(device=staging_buffer.device, priority=-1)
-            staging_buffer._gather_stream = staging_buffer._x2_hi if _x2_gp else staging_buffer._x2_lo
-        _x2_gg = _x2_flag("ggpu")
-        if _x2_gg:
-            # GPU-side span on the gather stream (producer wait + kernel); host span minus this = host/GIL time.
-            _x2_e0 = torch.cuda.Event(enable_timing=True)
-            _x2_e1 = torch.cuda.Event(enable_timing=True)
-            _x2_e0.record(staging_buffer.get_gather_stream())
         _x2t = X2.now()
         gather_all_layers_to_staging(
             k_buffers,
@@ -1097,10 +1022,6 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             ),
         )
         X2.add("p.gather", X2.now() - _x2t, local_bytes)
-        if _x2_gg:
-            _x2_e1.record(staging_buffer.get_gather_stream())
-            _x2_e1.synchronize()
-            X2.add("p.gather_gpu", _x2_e0.elapsed_time(_x2_e1) * 1e-3, local_bytes)
 
         # dst_staging_ptr points inside the peer's single staging ring.
         dst_staging_base = self.decode_kv_args_table[
@@ -4353,26 +4274,10 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 dp_rank=self.attn_dp_rank,
             )
 
-        # XFER-2 nbstream: the worker's current stream is the legacy default stream, so the gather's page-table
-        # H2D copies and its producer edge (wait_stream on the current stream) implicitly synchronize with every
-        # blocking stream on the device, incl. the other workers' mooncake copies on cudaStreamPerThread. That
-        # serializes the transfer threads through one queue. A private non-blocking stream per worker removes it.
-        _x2_dev = torch.device("cuda", self.kv_args.gpu_id)
-        _x2_nb = None
         if worker_index == 0:
-            # Engage line (PLATFORM-3 official-run check): one per P rank.
-            logger.warning("XFER-2 intake: ENABLED roomshard=%d jit=%d gprio=%d nbstream=%d swint=%d",
-                           *(int(_x2_flag(k)) for k in ("roomshard", "jit", "gprio", "nbstream", "swint")))
+            # Engage line: one per P rank.
+            logger.warning("XFER-2 intake: ENABLED roomshard=%d", int(_X2_ROOM_SHARD))
         while True:
-            _x2_si = _X2_SWINT_S if _x2_flag("swint") else _X2_SWINT_DEFAULT
-            if sys.getswitchinterval() != _x2_si:
-                sys.setswitchinterval(_x2_si)
-            if _x2_flag("nbstream"):
-                if _x2_nb is None:
-                    _x2_nb = torch.cuda.Stream(device=_x2_dev)
-                torch.cuda.set_stream(_x2_nb)
-            elif _x2_nb is not None:
-                torch.cuda.set_stream(torch.cuda.default_stream(_x2_dev))
             kv_chunk: Optional[TransferKVChunk] = None
             try:
                 kv_chunk = queue.get()
@@ -4828,7 +4733,6 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                         ("p.lag.enq->deq1", "p_enq", "p_deq1"),
                                         ("p.lag.defer1->concl", "p_defer1", "p_concl"),
                                     ])
-                                self.__dict__.get("_x2_jit", {}).pop(req.room, None)
                                 status = KVPoll.Success if all(polls) else KVPoll.Failed
                                 self.conclude_transfer(
                                     bootstrap_room=req.room,
@@ -5192,7 +5096,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         x2s = self.__dict__.setdefault("_x2_room_shard", {})
         if bootstrap_room not in x2s:
             x2s[bootstrap_room] = (
-                bootstrap_room % len(self.transfer_queues) if _x2_flag("roomshard") else shard_idx
+                bootstrap_room % len(self.transfer_queues) if _X2_ROOM_SHARD else shard_idx
             )
         shard_idx = x2s[bootstrap_room]
         if kv_chunk.is_last_chunk:
