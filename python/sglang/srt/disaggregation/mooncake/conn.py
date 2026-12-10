@@ -61,7 +61,6 @@ from sglang.srt.disaggregation.common.utils import (
     run_on_device,
 )
 from sglang.srt.disaggregation.mode import DisaggregationMode
-from sglang.srt.disaggregation.common import xfer2_trace as X2
 from sglang.srt.disaggregation.mooncake.buffers import (
     PEER_STAGING_KEY,
     BufferKeys,
@@ -511,10 +510,6 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             if self.enable_staging:
                 self._init_staging_allocator()
             self.start_decode_thread()
-        X2.start(
-            "P" if self.disaggregation_mode == DisaggregationMode.PREFILL else "D",
-            self.kv_args.engine_rank,
-        )
 
     def init_engine(self):
         self.engine = get_mooncake_transfer_engine()
@@ -733,19 +728,11 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             # Not ready yet: wait (bounded) for a watermark advance, then
             # re-enqueue to retry. A plain block-until-ready would head-of-line
             # block other rooms on this single worker thread.
-            _x2t = X2.now()
             with self._staging_ctx.watermark_cv:
                 self._staging_ctx.watermark_cv.wait(STAGING_WATERMARK_WAIT_S)
-            X2.add("p.defer_alloc" if c_offset == -1 else "p.defer_wm", X2.now() - _x2t)
-            X2.mark(kv_chunk.room, "p_defer1")
             queue.put(kv_chunk)
             return (-1, True)
 
-        _x2sent = kv_chunk.__dict__.setdefault("_x2_sent", set())
-        if req.mooncake_session_id in _x2sent:
-            X2.add("p.resend")
-        _x2sent.add(req.mooncake_session_id)
-        _x2t = X2.now()
         ret = staging_strategy.transfer(
             req.mooncake_session_id,
             kv_chunk.prefill_kv_indices,
@@ -762,9 +749,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 "reduce chunked_prefill_size."
             )
             return (-1, False)
-        X2.add("p.stg_transfer", X2.now() - _x2t)
         if ret == 0:
-            _x2t = X2.now()
             self.send_chunk_ready(
                 room=req.room,
                 chunk_idx=chunk_idx,
@@ -773,7 +758,6 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 writer_id=req.mooncake_session_id,
                 targets=[(req.endpoint, req.dst_port)],
             )
-            X2.add("p.chunk_ready_send", X2.now() - _x2t)
         return (ret, False)
 
     def _prefetch_staging_reqs(self, room: int, upto_tokens: Optional[int] = None):
@@ -906,7 +890,6 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             gather_all_layers_to_staging,
         )
 
-        _x2t = X2.now()
         gather_all_layers_to_staging(
             k_buffers,
             v_buffers,
@@ -919,7 +902,6 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 STAGING_COPY_BUFFERS_ALIGNED_16_KEY, False
             ),
         )
-        X2.add("p.gather", X2.now() - _x2t, local_bytes)
 
         # dst_staging_ptr points inside the peer's single staging ring.
         dst_staging_base = self.decode_kv_args_table[
@@ -937,7 +919,6 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 )
                 for src_idx, dst_idx in pairs
             ]
-        _x2t = X2.now()
         ret = self._transfer_copies(
             mooncake_session_id,
             [
@@ -948,7 +929,6 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 )
             ],
         )
-        X2.add("p.bts_kv", X2.now() - _x2t, local_bytes)
         if ret != 0:
             raise RuntimeError(
                 f"[Staging] Bulk RDMA transfer failed with ret={ret}. "
@@ -987,17 +967,13 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
 
         src_addrs, dst_addrs, lengths = zip(*transfer_blocks)
         # The decode side is blocked on this KV, so it rides the foreground lane.
-        _x2t = X2.now()
-        ret = self.engine.batch_transfer_sync(
+        return self.engine.batch_transfer_sync(
             mooncake_session_id,
             list(src_addrs),
             list(dst_addrs),
             list(lengths),
             TransferIntent.FOREGROUND,
         )
-        X2.add("p.bts_all", X2.now() - _x2t, sum(lengths))
-        X2.add("p.bts_blocks", 0.0, n=len(lengths))
-        return ret
 
     def _state_stride_mismatch(
         self,
@@ -3435,7 +3411,6 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 b0 = min(n, a0 + bp)
                 m = b0 - a0
                 per_entry = m * dst_item
-                t0 = X2.now()
                 stream.wait_stream(torch.cuda.current_stream(dev))
                 with torch.cuda.stream(stream):
                     idx = torch.from_numpy(src_idx[a0:b0]).to(dev, non_blocking=True)
@@ -3456,7 +3431,6 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                         False,  # p1207 port: ALIGNED_16 off = 1119 behaviour
                     )
                 stream.synchronize()
-                X2.add("p.dw2_gather", X2.now() - t0, per_entry * n_e)
                 d = dst_arr[a0:b0]
                 brk = np.flatnonzero(np.diff(d) != 1) + 1
                 starts = np.concatenate(([0], brk)).tolist()
@@ -3468,12 +3442,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                             (base + e * per_entry + a * dst_item, dst_ptrs[e] + int(d[a]) * dst_item, (b - a) * dst_item)
                         )
                 nblk += len(blocks)
-                t0 = X2.now()
                 ret = self._maxt_send_scratch(mooncake_session_id, scratch, blocks)
-                X2.add("p.dw2_bts", X2.now() - t0, per_entry * n_e)
                 if ret != 0:
                     return ret
-        X2.add("p.dw2_blocks", 0.0, nblk)
         logger.warning_once(
             "DWDP-2 TP-up direct KV send: prefill tp=%d -> decode tp=%d, heads %d -> %d, %d entries, "
             "batch %d pages, dst item %d B" % (self.attn_tp_size, info.dst_attn_tp_size, src_heads, nh, n_e, bp, dst_item)
@@ -3850,11 +3821,6 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                         MooncakeRequestStage.MOONCAKE_WORKER_SEND.level,
                     )
 
-                _x2c0 = X2.now()
-                if X2.ON and not kv_chunk.__dict__.get("_x2_deq"):
-                    kv_chunk._x2_deq = True
-                    X2.add("p.qwait", _x2c0 - kv_chunk.__dict__.get("_x2_tq", _x2c0))
-                    X2.mark(kv_chunk.room, "p_deq1")
                 # Counted at dequeue, before the status check, so
                 # `outstanding == 0` means nothing is dequeued or in flight --
                 # the predicate the abort ack relies on. The flag survives
@@ -4178,14 +4144,12 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                 and not skip_state
                                 and is_request_peer
                             ):
-                                _x2t = X2.now()
                                 state_rc = self.maybe_send_extra(
                                     req,
                                     kv_chunk.state_indices,
                                     executor,
                                     target_rank_registration_info,
                                 )
-                                X2.add("p.extra_state", X2.now() - _x2t)
                                 # Before the Failed check: an ABORT during the
                                 # send also marks the room Failed.
                                 if state_rc != 0:
@@ -4248,14 +4212,6 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
 
                             # Only sync status when all the dst ranks have received the kvcache
                             if len(polls) == req.required_dst_info_num:
-                                if X2.ON:
-                                    X2.mark(req.room, "p_concl")
-                                    X2.finish(req.room, [
-                                        ("p.lag.enq_last->concl", "p_enq_last", "p_concl"),
-                                        ("p.lag.enq->concl", "p_enq", "p_concl"),
-                                        ("p.lag.enq->deq1", "p_enq", "p_deq1"),
-                                        ("p.lag.defer1->concl", "p_defer1", "p_concl"),
-                                    ])
                                 status = KVPoll.Success if all(polls) else KVPoll.Failed
                                 self.conclude_transfer(
                                     bootstrap_room=req.room,
@@ -4288,9 +4244,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     )
 
                 if staging_deferred:
-                    X2.add("p.chunk_proc_deferred", X2.now() - _x2c0)
                     continue
-                X2.add("p.chunk_proc", X2.now() - _x2c0)
 
                 # A room started anew since this chunk was counted no longer
                 # counts it: the decrement and the report find nothing.
@@ -4622,12 +4576,6 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         shard_idx = x2s[bootstrap_room]
         if kv_chunk.is_last_chunk:
             x2s.pop(bootstrap_room, None)
-        if X2.ON:
-            kv_chunk._x2_tq = X2.now()
-            X2.mark(bootstrap_room, "p_enq")
-            if kv_chunk.is_last_chunk:
-                X2.mark(bootstrap_room, "p_enq_last")
-            X2.add("p.enq_shard%d" % shard_idx)
         self.transfer_queues[shard_idx].put(kv_chunk)
 
     def get_session_id(self):
