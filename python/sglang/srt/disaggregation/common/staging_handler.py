@@ -584,12 +584,6 @@ class DecodeStagingHandler:
             scatter_stream.wait_event(decode_req._req_to_token_ready)
 
         staging_view = self.staging_allocator.buffer.buffer[staging_offset:]
-        if page_start < 0:
-            # XFER-1: the request's TP-down state chunk, not KV pages.
-            with device_stream_context(scatter_stream):
-                return self.kv_manager._xfer_scatter_state(
-                    staging_view, decode_req, self, self.num_writers_for(receiver)
-                )
 
         req_pool_idx = decode_req.req.kv.req_pool_idx
         # page_start is suffix-relative (pages after the decode-side cached
@@ -991,12 +985,6 @@ def handle_staging_req(
             bytes_per_head_per_token,
             num_kv_layers,
         )
-        # XFER-1: TP-down state chunk (SWA window + DFLASH ring) of a stated size.
-        # p1207 port: 1207 decodes STAGING_REQ into a typed StagingReq (no raw frames), which has no
-        # field for the XSTATE size, so this stays inert unless the wire message carries one.
-        _xstate_bytes = getattr(req, "xstate_bytes", None)
-        if _xstate_bytes:
-            required = int(_xstate_bytes)
         result = staging_allocator.assign(required)
         if result is None:
             logger.error(
