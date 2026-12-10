@@ -375,6 +375,30 @@ class TestMuseSparkLaunchDefaults(CustomTestCase):
                 self.resolve(platform="hopper", env_out=env, **options)
                 self.assertEqual(env["SGLANG_MUSE_SPARK_HOPPER_KERNELS"], "False")
 
+    def test_the_megakernel_flag_keeps_the_variables_its_spec_sets(self):
+        """With --enable-nvidia-megakernel, a default the served spec requires
+        (FLAG_SETS_ENV) stays unset, so the flag sets the spec's value; without the
+        flag, or for a spec that does not require it, the default applies."""
+        name = "SGLANG_FLASHINFER_NVFP4_PER_TOKEN_ACTIVATION"
+        for flag, owned, expected in (
+            (False, {name}, "True"),
+            (True, set(), "True"),
+            (True, {name}, None),
+        ):
+            env = {}
+            with (
+                self.subTest(flag=flag, owned=owned),
+                patch.dict(os.environ),
+                patch(
+                    "sglang.srt.kernel_plugins.nvidia.binding.flag_env_names",
+                    return_value=frozenset(owned),
+                ) as names,
+            ):
+                os.environ.pop(name, None)
+                self.resolve(env_out=env, enable_nvidia_megakernel=flag)
+                self.assertEqual(env.get(name), expected)
+                self.assertEqual(names.called, flag)
+
     @staticmethod
     def _write_nvfp4_checkpoint(target, standalone_quant_config=False):
         from sglang.srt.configs.muse_spark import MuseSparkConfig
