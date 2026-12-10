@@ -196,9 +196,6 @@ _MAXT_RETIRED_SCRATCH_LOCK = threading.Lock()
 _DW2_TPUP = os.environ.get("DW2_TPUP_DIRECT", "0") == "1"
 _DW2_BATCH_MB = int(os.environ.get("DW2_TPUP_BATCH_MB", "128"))
 
-
-_DW2_CTL = os.environ.get("DW2_CTL_DIR", "")  # A/B only: file <dir>/dw2_off routes TP-up back to the stock path
-
 # XRACK-1 overlay: per-thread RDMA gather scratches (_maxt_scratch) grew by allocate-new + drop-old
 # without deregistering the old Mooncake region. Under RDMA (no custom mem pool) the scratch comes from the torch
 # caching allocator (expandable segments), so a later, larger scratch can start inside a freed-but-still-registered
@@ -213,9 +210,7 @@ _XR1_ERR_OVERLAP = -7
 
 
 def _dw2_tpup_ok(src_tp: int, dst_tp: int) -> bool:
-    if not (_DW2_TPUP and src_tp < dst_tp):
-        return False
-    return not (_DW2_CTL and os.path.exists(os.path.join(_DW2_CTL, "dw2_off")))
+    return _DW2_TPUP and src_tp < dst_tp
 
 
 def _maxt_total_heads(*, st, src_item, dst_item, tokens_per_item, src_tp, dst_tp, target_total):
