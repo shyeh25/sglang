@@ -271,7 +271,6 @@ def _xfer_eqtp_on() -> bool:
 # $XFER2_CTL_DIR/<name>_on | <name>_off (measurement only). Decided once per room where a flip mid-room matters.
 _X2_CTL = os.environ.get("XFER2_CTL_DIR", "")
 _X2_ENV = {
-    "skipdone": os.environ.get("XFER2_SKIP_DONE", "1") == "1",
     "roomshard": os.environ.get("XFER2_ROOM_SHARD", "0") == "1",
     "jit": os.environ.get("XFER2_JIT_STAGING", "0") == "1",
     "gprio": os.environ.get("XFER2_GATHER_PRIO", "0") == "1",
@@ -4362,8 +4361,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         _x2_nb = None
         if worker_index == 0:
             # Engage line (PLATFORM-3 official-run check): one per P rank.
-            logger.warning("XFER-2 intake: ENABLED skipdone=%d roomshard=%d jit=%d gprio=%d nbstream=%d swint=%d",
-                           *(int(_x2_flag(k)) for k in ("skipdone", "roomshard", "jit", "gprio", "nbstream", "swint")))
+            logger.warning("XFER-2 intake: ENABLED roomshard=%d jit=%d gprio=%d nbstream=%d swint=%d",
+                           *(int(_x2_flag(k)) for k in ("roomshard", "jit", "gprio", "nbstream", "swint")))
         while True:
             _x2_si = _X2_SWINT_S if _x2_flag("swint") else _X2_SWINT_DEFAULT
             if sys.getswitchinterval() != _x2_si:
@@ -4455,16 +4454,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 # When staging transfer is not yet ready (watermark/allocation pending),
                 # the chunk is re-enqueued and we break out of the req loop to retry later.
                 staging_deferred = False
-                _x2_done = kv_chunk.__dict__.setdefault("_x2_done", set())
-                _x2_skipdone = _x2_flag("skipdone")
                 for req in reqs_to_be_processed:
                     start_ts = time.perf_counter()
-                    # XFER-2: a target fully served on an earlier pass of this (deferred, re-enqueued) chunk is
-                    # not re-sent: no duplicate KV write into a ring region D may already have freed, no
-                    # duplicate CHUNK_READY, state or aux. Its poll still counts toward the conclusion.
-                    _x2_skip = _x2_skipdone and req.mooncake_session_id in _x2_done
-                    if _x2_skip:
-                        X2.add("p.skip_done")
                     if not req.is_dummy:
                         # Early exit if the request has failed
                         with self.session_lock:
@@ -4555,7 +4546,6 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                             # chunk deferred; do not rewrite it on the retry.
                             or req.mooncake_session_id
                             in kv_chunk.__dict__.get("_xfer_kv_done", ())
-                            or _x2_skip
                         ):
                             ret = 0
                         elif is_dcp_transfer:
@@ -4731,7 +4721,6 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                 kv_chunk.state_indices
                                 and not skip_state
                                 and is_request_peer
-                                and not _x2_skip
                             ):
                                 # XFER-1: TP-down SWA window + DFLASH ring as one staged bulk chunk.
                                 xfer_skip = ()
@@ -4814,7 +4803,6 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                     dst_tp_rank=target_rank_registration_info.dst_tp_rank,
                                     dst_attn_tp_size=target_rank_registration_info.dst_attn_tp_size,
                                 )
-                                and not _x2_skip
                                 else 0
                             )
                             if ret != 0:
@@ -4852,8 +4840,6 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                         else f"Failed to send aux data of {req.room}"
                                     ),
                                 )
-                        if not _x2_skip:
-                            _x2_done.add(req.mooncake_session_id)
                     else:
                         # Dummy request means the decode instance is not used, so its status can be marked as success directly
                         # Dummy request does not need to sync status to decode endpoint
