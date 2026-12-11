@@ -102,6 +102,9 @@ from sglang.srt.disaggregation.utils import (
     slice_dsa_tail_dst_ptrs_for_pp,
 )
 from sglang.srt.distributed.parallel_state import get_mooncake_transfer_engine
+from sglang.srt.distributed.device_communicators.kv_transfer_engine import (  # p1207 port
+    TransferIntent,
+)
 from sglang.srt.environ import envs
 from sglang.srt.observability.mooncake_trace import (
     MooncakeRequestStage,
@@ -125,6 +128,90 @@ from sglang.srt.server_args import ServerArgs
 from sglang.srt.utils.network import NetworkAddress
 
 logger = logging.getLogger(__name__)
+
+import triton  # noqa: E402  (MAXT-1 overlay: gather kernel launch)
+
+# MAXT-1 overlay: GPU-gathered head-sliced SWA / DFLASH-ring sends when prefill attn TP < decode attn TP.
+_MAXT_GATHER = os.environ.get("MAXT_HET_STATE_GATHER", "1") == "1"
+_MAXT_SCRATCH_MB = int(os.environ.get("MAXT_HET_SCRATCH_MB", "64"))
+
+
+def _maxt_gather_ok(src_tp: int, dst_tp: int) -> bool:
+    return _MAXT_GATHER and src_tp < dst_tp
+
+
+class _LocalStateFailure(int):
+    """Nonzero state-send rc for a failure local to one request (layout / item-length checks,
+    scratch allocation): nothing reached the decode session, so only the request fails and the
+    session is not blacklisted. Compares equal to -1 like any other failed rc."""
+
+
+_STATE_LOCAL_FAIL = _LocalStateFailure(-1)
+
+
+_CUDA_STICKY_ERRORS = (
+    "illegal memory access",
+    "device-side assert",
+    "unspecified launch failure",
+    "misaligned address",
+    "an illegal instruction",
+    "hardware stack error",
+    "uncorrectable ecc",
+)
+_CUDA_RECOVERABLE_ERRORS = (
+    "out of memory",
+    "invalid argument",
+    "invalid configuration",
+    "too many resources requested",
+)
+
+
+def _is_cuda_fatal(exc: BaseException) -> bool:
+    """A sticky CUDA fault (the context is unusable) the worker must not swallow. Recoverable
+    launch errors (invalid argument / configuration, too many resources, out of memory) are
+    request-local."""
+    msg = str(exc).lower()
+    if any(s in msg for s in _CUDA_STICKY_ERRORS):
+        return True
+    accel = getattr(torch, "AcceleratorError", None)
+    return (
+        accel is not None
+        and isinstance(exc, accel)
+        and not any(s in msg for s in _CUDA_RECOVERABLE_ERRORS)
+    )
+
+
+# Gather scratches retired after a failed send (see _maxt_send_scratch). Module-level so they
+# outlive a KV manager torn down by a PD role switch: the shared transfer engine may still be
+# reading a timed-out batch out of them.
+_MAXT_RETIRED_SCRATCH: List = []
+_MAXT_RETIRED_SCRATCH_LOCK = threading.Lock()
+
+
+def _maxt_total_heads(*, st, src_item, dst_item, tokens_per_item, src_tp, dst_tp, target_total):
+    """Global KV heads of a state: the target's for SWA; for the DFLASH ring (its own head count), the
+    unique T with T/src_tp whole heads per prefill item and max(1, T/dst_tp) heads per decode item."""
+    if st == StateType.SWA:
+        return target_total
+    env = int(os.environ.get("MAXT_DRAFT_KV_HEADS", "0"))
+    if not env:
+        # Item sizes alone can match a wrong head count; without the declared count the
+        # registration is refused, as for any other draft ring across attention TP sizes.
+        raise RuntimeError(
+            "MAXT: a draft KV ring needs the same attention TP size unless MAXT_DRAFT_KV_HEADS sets its heads"
+        )
+    cands = [env]
+    ok = []
+    for t in cands:
+        sh, dh = t // src_tp, max(1, t // dst_tp)
+        if sh and src_item % (tokens_per_item * sh) == 0:
+            hb = src_item // (tokens_per_item * sh)
+            if dst_item == tokens_per_item * dh * hb:
+                ok.append(t)
+    if len(ok) != 1:
+        raise RuntimeError(f"MAXT: cannot infer draft KV heads (cands {ok}); set MAXT_DRAFT_KV_HEADS")
+    return ok[0]
+
 
 _REPLICATED_STATE_TYPES = frozenset(
     {
@@ -832,6 +919,26 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             return -1
         return 0
 
+    def _transfer_data(self, mooncake_session_id, transfer_blocks):
+        """[p1207 port] Raw (src_addr, dst_addr, length) write, as 1119's _transfer_data.
+
+        1207 routes its own sends through self.transport (registered buffer keys); the MAXT-1 /
+        DWDP-2 overlay paths gather into their own registered scratch and write to absolute
+        decode addresses, so they keep the raw engine call (same call the transport makes).
+        """
+        if not transfer_blocks:
+            return 0
+
+        src_addrs, dst_addrs, lengths = zip(*transfer_blocks)
+        # The decode side is blocked on this KV, so it rides the foreground lane.
+        return self.engine.batch_transfer_sync(
+            mooncake_session_id,
+            list(src_addrs),
+            list(dst_addrs),
+            list(lengths),
+            TransferIntent.FOREGROUND,
+        )
+
     def _state_stride_mismatch(
         self,
         *,
@@ -1144,6 +1251,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             StateType.DRAFT_RING in state_types
             and self.kv_args.draft_kv_ring_paged
             and registration_info.dst_attn_tp_size != self.attn_tp_size
+            # MAXT-1 overlay: TP-up rings are head-sliced by _maxt_send_state_gathered.
+            and not _maxt_gather_ok(self.attn_tp_size, registration_info.dst_attn_tp_size)
         ):
             # An MHA draft's ring rows hold this rank's head shard, sent unsliced.
             return False, (
@@ -1169,6 +1278,30 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             if not dst_data_ptrs or not dst_item_lens:
                 # Nothing published for this component; let the send path report it.
                 fully_checked = False
+                continue
+            if (
+                st in (StateType.SWA, StateType.DRAFT_RING)
+                and not self.is_mla_backend
+                and not self.is_hybrid_mla_backend
+                and _maxt_gather_ok(self.attn_tp_size, registration_info.dst_attn_tp_size)
+            ):
+                # MAXT-1 overlay: TP-up SWA pages / ring rows are head-sliced by
+                # _maxt_send_state_gathered, so decode items are a head slice of
+                # prefill items (ring: prefill 2 heads x 128 B, decode 1 head).
+                # Check that the head split is consistent instead of equal lens.
+                if st == StateType.DRAFT_RING:
+                    try:
+                        _maxt_total_heads(
+                            st=st,
+                            src_item=self.kv_args.state_item_lens[i][0],
+                            dst_item=dst_item_lens[0],
+                            tokens_per_item=1,
+                            src_tp=self.attn_tp_size,
+                            dst_tp=registration_info.dst_attn_tp_size,
+                            target_total=0,
+                        )
+                    except Exception as e:
+                        return False, f"MAXT: {st} TP-up ring layout: {e}"
                 continue
             try:
                 mismatch = self._state_stride_mismatch(
@@ -2720,6 +2853,52 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     and self.attn_tp_size
                     != target_rank_registration_info.dst_attn_tp_size
                 )
+                if (
+                    has_heterogeneous_attn_tp
+                    and st in (StateType.SWA, StateType.DRAFT_RING)
+                    and not self.is_mla_backend
+                    and not self.is_hybrid_mla_backend
+                    and _maxt_gather_ok(
+                        self.attn_tp_size,
+                        target_rank_registration_info.dst_attn_tp_size,
+                    )
+                ):
+                    # A local gather error (layout check, scratch allocation) fails
+                    # this request only and stops its remaining state; it must not
+                    # end the transfer worker or blacklist the session. The send
+                    # itself never raises (_maxt_send_scratch turns a transport
+                    # exception into a nonzero rc); a sticky CUDA fault and the
+                    # retired-scratch limit propagate to the worker's handler.
+                    try:
+                        gather_rc = self._maxt_send_state_gathered(
+                            req=req,
+                            st=st,
+                            src_indices=list(indices),
+                            dst_indices=list(dst_indices),
+                            # p1207 port: 1207 passes buffer keys here; MAXT needs raw pointers
+                            src_data_ptrs=list(self.kv_args.state_data_ptrs[i]),
+                            src_item_lens=src_item_lens,
+                            dst_data_ptrs=list(
+                                target_rank_registration_info.dst_state_data_ptrs[i]
+                                if i < len(target_rank_registration_info.dst_state_data_ptrs)
+                                else []
+                            ),
+                            dst_item_lens=dst_item_lens,
+                            dst_tp_rank=target_rank_registration_info.dst_tp_rank,
+                            dst_attn_tp_size=(
+                                target_rank_registration_info.dst_attn_tp_size
+                            ),
+                        )
+                    except Exception as exc:
+                        if _is_cuda_fatal(exc):
+                            raise
+                        logger.exception(
+                            "TP-up %s state gather failed for room %s", st, getattr(req, "room", None)
+                        )
+                        # An earlier transport failure keeps its own rc.
+                        return rc or _STATE_LOCAL_FAIL
+                    rc = gather_rc or rc
+                    continue
                 slice_kv_heads = (
                     has_heterogeneous_attn_tp
                     and not self.is_mla_backend
@@ -3118,6 +3297,198 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             )
 
         return self._transfer_copies(req.mooncake_session_id, copies)
+
+    def _maxt_scratch(self, nbytes: int):
+        """Per-thread registered scratch for state gathers (MAXT-1 overlay)."""
+        tid = threading.get_ident()
+        bufs = self.__dict__.setdefault("_maxt_scratch_bufs", {})
+        buf = bufs.get(tid)
+        if buf is None or buf.get_size() < nbytes:
+            from sglang.srt.disaggregation.common.staging_buffer import StagingBuffer
+            from sglang.srt.disaggregation.common.staging_handler import (
+                _get_custom_mem_pool,
+            )
+
+            size = max(nbytes, _MAXT_SCRATCH_MB << 20)
+            gpu = self.kv_args.gpu_id
+            dev = f"cuda:{gpu}"
+            pool, _ = _get_custom_mem_pool(dev)
+            with self.__dict__.setdefault("_maxt_scratch_lock", threading.Lock()):
+                buf = StagingBuffer(size, dev, gpu, custom_mem_pool=pool)
+                self._register_staging_memory(buf.get_ptr(), buf.get_size())
+            bufs[tid] = buf
+            logger.info("MAXT gather scratch %.0f MB on %s (thread %s)", size / 2**20, dev, tid)
+        return buf
+
+    def _maxt_send_scratch(self, mooncake_session_id, scratch, blocks) -> int:
+        """Send `blocks` out of `scratch`; on failure retire the scratch.
+
+        batch_transfer_sync returns -1 on its timeout with the batch still reading
+        the scratch (see _poison_unsettled_send), so a failed send's scratch leaves
+        this thread's cache and stays allocated and registered for good: the next
+        gather gets a fresh one instead of overwriting or deregistering it.
+
+        Everything past this point is a transport failure: an exception from the
+        send (other than a sticky CUDA fault) returns -1 like a failed write."""
+        try:
+            ret = self._transfer_data(mooncake_session_id, blocks)
+        except Exception as exc:
+            self._maxt_retire_scratch(scratch)
+            if _is_cuda_fatal(exc):
+                raise
+            logger.exception("MAXT gather send to session %s raised", mooncake_session_id)
+            return -1
+        if ret != 0:
+            self._maxt_retire_scratch(scratch)
+        return ret
+
+    def _maxt_retire_scratch(self, scratch) -> None:
+        bufs = self.__dict__.get("_maxt_scratch_bufs", {})
+        tid = threading.get_ident()
+        if bufs.get(tid) is scratch:
+            del bufs[tid]
+        # A transport-tracked registration (_register_staging_memory) would be
+        # deregistered by transport.close() on teardown: stop tracking it, keeping
+        # the engine registration. The key stays in _staging_keys so later keys
+        # never reuse its index.
+        key = getattr(self, "_staging_keys", {}).get(scratch.get_ptr())
+        regs = getattr(getattr(self, "transport", None), "_registrations", None)
+        if key is not None and regs is not None:
+            regs.pop(key, None)
+        with _MAXT_RETIRED_SCRATCH_LOCK:
+            _MAXT_RETIRED_SCRATCH.append(scratch)
+            n = len(_MAXT_RETIRED_SCRATCH)
+            total = sum(s.get_size() for s in _MAXT_RETIRED_SCRATCH)
+        logger.warning(
+            "MAXT gather scratch [%#x, +%d) retired after a failed send (%d retired, %.0f MB)",
+            scratch.get_ptr(), scratch.get_size(), n, total / 2**20,
+        )
+
+    def _maxt_send_state_gathered(
+        self,
+        *,
+        req: TransferInfo,
+        st: StateType,
+        src_indices: List[int],
+        dst_indices: List[int],
+        src_data_ptrs: List[int],
+        src_item_lens: List[int],
+        dst_data_ptrs: List[int],
+        dst_item_lens: List[int],
+        dst_tp_rank: int,
+        dst_attn_tp_size: int,
+    ) -> int:
+        """TP-up head-sliced send of SWA pages / DFLASH ring rows (MAXT-1 overlay).
+
+        One GPU gather of this rank's head slice for the target decode rank into a
+        registered scratch laid out as the decode items, then one transfer per run
+        of consecutive decode items, instead of one transfer per token per layer.
+        """
+        from sglang.srt.disaggregation.common.staging_buffer import (
+            _fused_gather_to_staging_kernel,
+            compute_head_slice_params,
+            resolve_total_kv_heads,
+        )
+        from sglang.srt.disaggregation.utils import draft_kv_ring_row_pairs
+
+        if len(src_indices) != len(dst_indices):
+            if st == StateType.DRAFT_RING:
+                raise RuntimeError(
+                    f"draft ring row count mismatch: {len(src_indices)} vs {len(dst_indices)}"
+                )
+            n = min(len(src_indices), len(dst_indices))
+            src_indices, dst_indices = src_indices[:n], dst_indices[:n]
+        if st == StateType.DRAFT_RING:
+            src_indices, dst_indices = draft_kv_ring_row_pairs(src_indices, dst_indices)
+            tokens_per_item = 1
+        else:
+            if self.kv_args.swa_kv_cache_layout != "nhd":
+                raise RuntimeError(
+                    f"MAXT gather needs NHD SWA pages, got {self.kv_args.swa_kv_cache_layout}"
+                )
+            tokens_per_item = self.kv_args.page_size
+        if not src_indices:
+            return 0
+        src_k, src_v, dst_k, dst_v, nl = self.get_mha_kv_ptrs_with_pp(src_data_ptrs, dst_data_ptrs)
+        _, _, dst_kl, dst_vl, _ = self.get_mha_kv_ptrs_with_pp(src_item_lens, dst_item_lens)
+        src_ptrs, dst_ptrs, dst_lens = src_k + src_v, dst_k + dst_v, dst_kl + dst_vl
+        if len(src_ptrs) != len(src_data_ptrs) or 2 * nl != len(src_data_ptrs):
+            raise RuntimeError(f"MAXT gather: unpaired {st} entries {len(src_data_ptrs)}")
+        src_item, dst_item = src_item_lens[0], dst_lens[0]
+        if any(x != src_item for x in src_item_lens) or any(x != dst_item for x in dst_lens):
+            raise RuntimeError(f"MAXT gather: non-uniform {st} item lens")
+        total = _maxt_total_heads(
+            st=st,
+            src_item=src_item,
+            dst_item=dst_item,
+            tokens_per_item=tokens_per_item,
+            src_tp=self.attn_tp_size,
+            dst_tp=dst_attn_tp_size,
+            target_total=resolve_total_kv_heads(self.kv_args, self.attn_tp_size),
+        )
+        src_heads = total // self.attn_tp_size
+        dst_heads = max(1, total // dst_attn_tp_size)
+        head_bytes = src_item // (tokens_per_item * src_heads)
+        src_head_start, nh, dst_head_start, _ = compute_head_slice_params(
+            src_attn_tp_size=self.attn_tp_size,
+            dst_attn_tp_size=dst_attn_tp_size,
+            src_tp_rank=self.kv_args.engine_rank,
+            dst_tp_rank=dst_tp_rank,
+            total_kv_heads=total,
+        )
+        assert nh == dst_heads and dst_head_start == 0
+        n_items = len(src_indices)
+        elems_per_token = nh * head_bytes
+        per_entry = n_items * tokens_per_item * elems_per_token
+        assert per_entry == n_items * dst_item
+        n_entries = len(src_ptrs)
+        scratch = self._maxt_scratch(per_entry * n_entries)
+        gpu = self.kv_args.gpu_id
+        dev = torch.device("cuda", gpu)
+        with torch.cuda.device(gpu):
+            stream = scratch.get_gather_stream()
+            stream.wait_stream(torch.cuda.current_stream(dev))
+            with torch.cuda.stream(stream):
+                ptr_tab = torch.tensor(src_ptrs, dtype=torch.int64, device=dev)
+                idx = torch.tensor(src_indices, dtype=torch.int64, device=dev)
+                out = scratch.buffer[: per_entry * n_entries].view(torch.int8)
+                grid = (n_entries, triton.cdiv(per_entry, 1024))
+                _fused_gather_to_staging_kernel[grid](
+                    ptr_tab,
+                    idx,
+                    out,
+                    n_items * tokens_per_item,
+                    src_heads * head_bytes,
+                    src_head_start * head_bytes,
+                    per_entry,
+                    elems_per_token,
+                    tokens_per_item,
+                    1024,
+                    16,  # p1207 port: ELEMS_PER_16B (int8)
+                    False,  # p1207 port: ALIGNED_16 off = 1119 behaviour
+                )
+            stream.synchronize()
+        base = scratch.get_ptr()
+        dst_arr = np.asarray(dst_indices, dtype=np.int64)
+        brk = np.flatnonzero(np.diff(dst_arr) != 1) + 1
+        starts = np.concatenate(([0], brk))
+        ends = np.concatenate((brk, [n_items]))
+        blocks = []
+        for e in range(n_entries):
+            for a, b in zip(starts.tolist(), ends.tolist()):
+                blocks.append(
+                    (
+                        base + e * per_entry + a * dst_item,
+                        dst_ptrs[e] + int(dst_arr[a]) * dst_item,
+                        (b - a) * dst_item,
+                    )
+                )
+        logger.warning_once(
+            "MAXT gathered %s TP-up send: prefill tp=%d -> decode tp=%d, total heads %d, "
+            "%d entries x %d items, %d blocks"
+            % (st, self.attn_tp_size, dst_attn_tp_size, total, n_entries, n_items, len(blocks))
+        )
+        return self._maxt_send_scratch(req.mooncake_session_id, scratch, blocks)
 
     def _send_swa_state_slice(
         self,
@@ -3543,13 +3914,15 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                 ):
                                     break
                                 if state_rc != 0:
-                                    with self.session_lock:
-                                        self.session_failures[
-                                            req.mooncake_session_id
-                                        ] += 1
-                                        self.failed_sessions.add(
-                                            req.mooncake_session_id
-                                        )
+                                    # A request-local failure never reached the session.
+                                    if not isinstance(state_rc, _LocalStateFailure):
+                                        with self.session_lock:
+                                            self.session_failures[
+                                                req.mooncake_session_id
+                                            ] += 1
+                                            self.failed_sessions.add(
+                                                req.mooncake_session_id
+                                            )
                                     self.conclude_failure(
                                         bootstrap_room=kv_chunk.room,
                                         failure_reason=(
