@@ -2461,6 +2461,7 @@ class TestHeteroTpSwaStateTransfer(CustomTestCase):
             # The next gather registers a fresh scratch (RDMA path), never
             # deregistering the retired one.
             with (
+                patch("sglang.srt.disaggregation.mooncake.conn._XR1_FIX", True),
                 patch(
                     "sglang.srt.disaggregation.common.staging_handler._get_custom_mem_pool",
                     return_value=(None, None),
