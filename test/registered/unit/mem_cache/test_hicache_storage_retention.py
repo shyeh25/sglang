@@ -21,11 +21,7 @@ from sglang.srt.arg_groups.hicache_hook import (
 )
 from sglang.srt.environ import _DEPRECATED_ENVS, REMOVED_ENVS, envs
 from sglang.srt.managers.req import Req
-from sglang.srt.mem_cache import (
-    msfp_atrium,
-    storage_maintenance,
-    unified_radix_cache,
-)
+from sglang.srt.mem_cache import storage_maintenance, unified_radix_cache
 from sglang.srt.mem_cache.base_prefix_cache import MatchPrefixParams
 from sglang.srt.mem_cache.buffer_mode.pipeline import BufferModePipeline
 from sglang.srt.mem_cache.buffer_mode.storage_existence_cache import (
@@ -631,7 +627,6 @@ def _pipeline(tree, retention=None):
         page_size=PAGE,
         tree_core=tree,
     )
-    pipeline._msfp_rw_force = False
     pipeline._swa_component = SimpleNamespace(pool_name=SWA, sliding_window_size=PAGE)
     pipeline._further_window_components = ()
     pipeline.ongoing_backup = {}
@@ -711,22 +706,6 @@ class TestBufferPipelineHooks(CustomTestCase):
         self.assertEqual(args[3], 2)  # a PAGE-token window spans 2 pages
         pipeline._free_staging_now.assert_called_once()
         pipeline._finish_inflight.assert_called_once()
-
-    def test_atrium_removal_goes_through_maintenance(self):
-        pipeline = _pipeline(self.tree)
-        pipeline._cache.storage_maintenance = _sync_maintenance(self.backend)
-        beliefs = pipeline._cache.storage_existence_cache
-        beliefs.pool(SWA).add(["a"])
-        self.assertEqual(msfp_atrium._remove(pipeline, beliefs, SWA, ["a"], True), 1)
-        self.assertEqual([c[:2] for c in self.backend.calls], [("remove", ["a"])])
-        self.assertFalse(beliefs.pool(SWA).covered(["a"]))
-        self.assertTrue(pipeline._pool_covered(SWA, ["a"]))
-        self.assertEqual(msfp_atrium._remove(pipeline, beliefs, SWA, [], True), 0)
-        pipeline._cache.storage_maintenance = _sync_maintenance(_Backend(remove=False))
-        with self.assertLogs(storage_maintenance.logger, level=logging.WARNING):
-            self.assertEqual(
-                msfp_atrium._remove(pipeline, beliefs, SWA, ["b"], True), 0
-            )
 
 
 # ---------------------------------------------------------------- cache wiring

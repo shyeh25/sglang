@@ -170,28 +170,6 @@ if TYPE_CHECKING:
 
 from sglang.srt.utils.rank_consensus_checker import rank_consensus
 
-import os as _msfp_os
-import time as _msfp_time
-
-# msfp kvpool-l3swa (L3SWA-1): SGLANG_MSFP_L3_SWALOAD=1, see mem_cache/msfp_l3swa.py.
-from sglang.srt.mem_cache import msfp_l3swa as _msfp_l3swa
-
-# msfp kvpool-excl (KVPOOL-4): SGLANG_MSFP_L3_EXCL=1, see buffer_mode/pipeline.py.
-_MSFP_L3_EXCL = _msfp_os.environ.get("SGLANG_MSFP_L3_EXCL", "0") == "1"
-_MSFP_L3_EXCL_ASYNC = _msfp_os.environ.get("SGLANG_MSFP_L3_EXCL_ASYNC", "0") == "1"
-_MSFP_L3_EXCL_TOUCH = _msfp_os.environ.get("SGLANG_MSFP_L3_EXCL_TOUCH", "1") == "1"
-# kvpool-excl v1.2 (KVPOOL-6), see buffer_mode/pipeline.py: victim-only, fence-free D2H.
-_MSFP_L3_EXCL_NOFENCE = _msfp_os.environ.get("SGLANG_MSFP_L3_EXCL_NOFENCE", "0") == "1"
-# kvpool-excl v2 window-at-evict (KVPOOL-6): SGLANG_MSFP_L3_EXCL_WINTOUCH=1. Under
-# exclusive, a lane's tail SWA window is put at insert and its Full KV at device
-# eviction (~220-300 s later); L3 evicts by lease deadline (put / exist / get), so the
-# window ages out first and the Full copy is unservable (12-03: 88.5% miss at idle
-# gaps 300-400 s). At each Full victim's eviction, refresh (batch_is_exist = read
-# lease, no bytes) the victim's tail window pages in every window pool and their
-# sidecars, so both clocks start at eviction. Cache placement only (Q1).
-_MSFP_L3_EXCL_WINTOUCH = _msfp_os.environ.get("SGLANG_MSFP_L3_EXCL_WINTOUCH", "0") == "1"
-
-
 T = TypeVar("T")
 
 
@@ -772,8 +750,6 @@ class UnifiedRadixCache(BasePrefixCache):
                 # drop-newest and punch storage holes.
                 write_backlog_cap=2 * self.token_to_kv_pool_allocator.size_full,
             )
-            if _msfp_l3swa.ENABLED:
-                _msfp_l3swa.engage(self)
         self._init_storage_retention()
         # State initialization
         if self.buffer_pipeline is not None:
@@ -1547,8 +1523,6 @@ class UnifiedRadixCache(BasePrefixCache):
                     if node_id in copied and self.tree_core.is_backuped(node_id):
                         # Land the batch first: a demote frees slots its copies read.
                         demote_queued()
-                    if _MSFP_L3_EXCL and ct == BASE_COMPONENT_TYPE:
-                        self._msfp_excl_pre_evict(node_id)
                     backup_kv = self._evict_device_leaf(node_id, tracker)
                     if backup_kv is not None:
                         written = self._execute_and_commit_kv_backup(
@@ -1663,112 +1637,9 @@ class UnifiedRadixCache(BasePrefixCache):
         finally:
             self.tree_core.end_joint_eviction()
 
-    def _msfp_excl_pre_evict(self, node_id: NodeId) -> None:
-        """kvpool-excl: write a device victim's Full KV to L3 before its pages
-        are freed. Every TP rank evicts the same victims, so every rank runs
-        the blocking D2H drain here; a rank whose staging is full just leaves
-        that victim out of L3 (the cross-rank existence check turns it into a
-        miss), so tree decisions never depend on per-rank staging state.
-
-        v1: drain every buffer ack. v1.2 (NOFENCE): drain only the victim's
-        acks (its copy ran fence-free on the victim stream). v1.1/v1.3 (ASYNC):
-        no host drain; the victim's entries were unlocked at stage."""
-        bp = self.buffer_pipeline
-        if bp is None or not self.enable_storage:
-            return
-        t0 = _msfp_time.perf_counter()
-        staged = 0
-        try:
-            staged = bp.msfp_excl_stage(node_id)
-        finally:
-            if _MSFP_L3_EXCL_ASYNC:
-                pass  # v1.3: entries unlocked at stage (pipeline._msfp_excl_release_async)
-            elif _MSFP_L3_EXCL_NOFENCE:
-                vids = bp.msfp_excl_victim_ack_ids(node_id)
-                if vids:
-                    self._msfp_excl_drain(only=vids)
-            else:
-                self._msfp_excl_drain()
-        if _MSFP_L3_EXCL_WINTOUCH or (staged < 0 and _MSFP_L3_EXCL_TOUCH):
-            self._msfp_excl_touch(node_id, covered=staged < 0)
-        bp.msfp_excl_log(_msfp_time.perf_counter() - t0)
-
-    def _msfp_excl_touch(self, node_id: NodeId, covered: bool) -> None:
-        """Refresh L3 leases at eviction: a covered victim's Full KV and its KV
-        sidecars (TOUCH; its L3 copy is now the only one), and under WINTOUCH
-        the victim's tail window in every window pool plus their sidecars.
-        Async (StorageMaintenance queue); measurement-safe."""
-        maintenance = self.storage_maintenance
-        if not maintenance.supports("touch"):
-            return
-        bp = self.buffer_pipeline
-        c = bp._msfp_excl_v12
-        try:
-            own = list(self.tree_core.get_hash_values(node_id) or ())
-            specs = list(self.sidecar_pool_specs)
-            if covered and _MSFP_L3_EXCL_TOUCH and own:
-                maintenance.touch(PoolName.KV, own)
-                for spec in specs:
-                    if spec.indices_from_pool == PoolName.KV:
-                        maintenance.touch(spec.pool_name, own)
-                c[5] += len(own)
-            if _MSFP_L3_EXCL_WINTOUCH:
-                comps = list(bp._swa_components())
-                need = max((comp.full_window_pages for comp in comps), default=0)
-                if need <= 0:
-                    return
-                tail = own[-need:]
-                if len(tail) < need:
-                    pre = self.tree_core.get_prefix_hash_values(node_id) or ()
-                    if pre:
-                        tail = list(pre[-(need - len(tail)):]) + tail
-                if not tail:
-                    return
-                for comp in comps:
-                    pages = tail[-comp.full_window_pages:]
-                    maintenance.touch(comp.pool_name, pages)
-                    for spec in specs:
-                        if spec.indices_from_pool == comp.pool_name:
-                            maintenance.touch(spec.pool_name, pages)
-                c[4] += len(tail)
-        except Exception as e:  # measurement only
-            logger.warning("msfp kvpool-excl touch failed: %r", e)
-
-    def _msfp_excl_drain(self, only: Optional[set] = None) -> None:
-        """Blocking D2H drain of staged buffer-mode backups on this rank
-        (writing_check(write_back=True) waits on the host-mode dict, which is
-        empty in buffer mode). Each finished ack unlocks its source node and
-        submits the storage put from staging. ``only``: just the acks carrying
-        these ack ids (v1.2: the victim's own copy); None: every buffer ack (v1)."""
-        cc = self.cache_controller
-        bp = self.buffer_pipeline
-        if only is None:
-            cc.start_writing()
-        for _ in range(4):
-            if not bp.ongoing_write_through or not cc.ack_write_queue:
-                break
-            keep = []
-            for ack in cc.ack_write_queue:
-                if not all(a in bp.ongoing_write_through for a in ack.node_ids) or (
-                    only is not None and not only.intersection(ack.node_ids)
-                ):
-                    keep.append(ack)  # not ours: leave it to writing_check
-                    continue
-                ack.finish_event.synchronize()
-                for ack_id in ack.node_ids:
-                    self._finish_write_through_ack(ack_id)
-                self._log_write_ack_metrics(ack)
-            if len(keep) == len(cc.ack_write_queue):
-                break
-            cc.ack_write_queue[:] = keep
-            if only is not None:
-                break
-
     def _evict_leaf_with_backup(
         self, node_id: NodeId, tracker: dict[ComponentType, int]
     ) -> None:
-        if _MSFP_L3_EXCL:
-            self._msfp_excl_pre_evict(node_id)
         backup_kv = self._evict_device_leaf(node_id, tracker)
         if backup_kv is None:
             return
@@ -3350,22 +3221,6 @@ class UnifiedRadixCache(BasePrefixCache):
 
         aux_xfers = [x for xfers in comp_xfers.values() for x in xfers]
         aux_xfers.extend(sidecar_xfers)
-        msfp_l3swa_on = buffer_mode and _msfp_l3swa.active()
-        if msfp_l3swa_on:
-            # kvpool-l3swa: the device-Full head counts as KV-present in the L3 query.
-            msfp_drop = assume_stored and _msfp_l3swa._NO_ASSUME
-            if msfp_drop:
-                assume_stored = False
-            msfp_head = (
-                0
-                if assume_stored
-                else _msfp_l3swa.head_pages(
-                    self, prefetch_key, matched_prefix_tokens, extra_key, cache_salt,
-                    storage_start,
-                )
-            )
-            _msfp_l3swa.on_submit(self, msfp_head, msfp_drop)
-            self.cache_controller._msfp_l3swa_next_head = msfp_head
         # Built after the hit query, from its hit page keys; passed only when
         # this shard publishes, keeping every other call shape.
         event_kwargs = {}
@@ -3394,8 +3249,6 @@ class UnifiedRadixCache(BasePrefixCache):
             ),
             **event_kwargs,
         )
-        if msfp_l3swa_on:
-            self.cache_controller.__dict__.pop("_msfp_l3swa_next_head", None)
         operation = submission.operation
         if operation is None:
             assert submission.decision is not None
@@ -3707,8 +3560,6 @@ class UnifiedRadixCache(BasePrefixCache):
             request, operation, hash_value, host_indices
         ):
             # Hybrid all-or-nothing check failed; result already discarded.
-            if _msfp_l3swa.active():
-                _msfp_l3swa.on_staged(self, operation, ok=False)
             return
 
         allocated_tokens = len(host_indices)
@@ -3728,8 +3579,6 @@ class UnifiedRadixCache(BasePrefixCache):
         if self.buffer_pipeline is not None:
             # No graft: release the rank-local tail beyond the synced usable
             # length, then park the bounce for admission-time consumption.
-            if _msfp_l3swa.active():
-                _msfp_l3swa.on_staged(self, operation, ok=True)
             return self.buffer_pipeline.stage_completed_prefetch(
                 request, completed_tokens, hash_value
             )
@@ -4507,8 +4356,6 @@ class UnifiedRadixCache(BasePrefixCache):
                     parked.popleft()
             for operation in _drain_queue(cc.prefetch_hit_queue, n_storage_hit):
                 self._invalidate_absent_from_hit_query(operation)
-                if buffer_mode and _msfp_l3swa.active():
-                    _msfp_l3swa.on_hit(self, operation)
                 request = operation.handle
                 hit_tokens = operation.storage_hit_count
                 info = self.ongoing_prefetch.get(request)
@@ -5248,11 +5095,6 @@ class UnifiedRadixCache(BasePrefixCache):
         """None means admission retries without committing a load: buffer
         mode, or a host-only anchor whose previous load-back is still in flight."""
         if self.buffer_pipeline is not None:
-            if _msfp_l3swa.active():
-                msfp_pre = _msfp_l3swa.on_load_back_pre(self, params)
-                out = self.buffer_pipeline.init_load_back(params)
-                _msfp_l3swa.on_load_back_post(self, params, msfp_pre, out)
-                return out
             return self.buffer_pipeline.init_load_back(params)
         best_match_node_id = params.best_match_node
         mem_quota = params.mem_quota
