@@ -999,6 +999,9 @@ class Envs:
     # windows of each root-to-node path in the storage backend and removes the
     # older ones. Needs a storage backend that can remove pages.
     SGLANG_HICACHE_STORAGE_SWA_WINDOWS_PER_PATH = EnvInt(0)
+    # Threads per rank that read the storage batches of one prefetch in
+    # parallel when it spans more than one batch; 1 reads them one at a time.
+    SGLANG_HICACHE_STORAGE_PREFETCH_IO_THREADS = EnvInt(4)
     SGLANG_HICACHE_NIXL_BACKEND_STORAGE_DIR = EnvStr(None)
     # NIXL plugin to use when --hicache-storage-backend-extra-config marks none
     # active; "auto" lets NIXL pick by priority and availability.
@@ -2979,6 +2982,9 @@ _DEPRECATED_ENVS: Dict[str, _DeprecatedEnv] = {
     ),
     "SGLANG_MSFP_L3_TOUCH": _DeprecatedEnv(
         replacement="SGLANG_HICACHE_STORAGE_TOUCH_INTERVAL"
+    ),
+    "SGLANG_MSFP_L3_PARIO": _DeprecatedEnv(
+        replacement="SGLANG_HICACHE_STORAGE_PREFETCH_IO_THREADS"
     ),
 }
 

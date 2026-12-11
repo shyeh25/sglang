@@ -17,6 +17,7 @@ limitations under the License.
 import logging
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from functools import partial
 from queue import Empty, Queue
@@ -44,6 +45,7 @@ from sglang.srt.arg_groups.kv_shard_hook import (
     KV_SHARD_NATIVE_STORAGE_BACKENDS,
     check_kv_shard_storage,
 )
+from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import (
     is_dp_attention_enabled,
 )
@@ -85,48 +87,6 @@ def storage_model_name(
     ]
     return "-".join(part for part in parts if part)
 
-
-
-# ---- msfp kvpool-l3-pario helpers (env gate SGLANG_MSFP_L3_PARIO, default 4; 1 = stock serial loop) ----
-import os as _msfp_os
-from concurrent.futures import ThreadPoolExecutor as _MsfpTPE
-
-
-def _msfp_pario_threads() -> int:
-    try:
-        return max(1, int(_msfp_os.environ.get("SGLANG_MSFP_L3_PARIO", "4")))
-    except ValueError:
-        return 1
-
-
-def _msfp_pario_pool(ctrl, n: int):
-    pool = getattr(ctrl, "_msfp_pario_executor", None)
-    if pool is None:
-        pool = _MsfpTPE(max_workers=n, thread_name_prefix="hicache-l3-pario")
-        ctrl._msfp_pario_executor = pool
-        ctrl._msfp_pario_stats = [0, 0, 0.0, time.monotonic()]  # ops, pages, busy s, last log
-        logger.info("msfp kvpool-l3-pario: %d parallel L3 batches per rank", n)
-    return pool
-
-
-def _msfp_pario_account(ctrl, pages: int, secs: float) -> None:
-    # Per-rank L3 load rate while loading: bytes per page from the host pool
-    # (K+V, this rank's heads), logged at most every 60 s.
-    st = ctrl._msfp_pario_stats
-    st[0] += 1
-    st[1] += pages
-    st[2] += secs
-    now = time.monotonic()
-    if now - st[3] >= 60.0 and st[2] > 0:
-        # Mooncake's gb_per_page is the K size of one page (GiB); MHA stores K and V.
-        be = getattr(ctrl, "storage_backend", None)
-        gbpp = getattr(be, "gb_per_page", None) or 0.0
-        page_bytes = gbpp * (1 << 30) * (1 if getattr(be, "is_mla_backend", False) else 2)
-        logger.info(
-            "msfp kvpool-l3-pario: ops=%d pages=%d busy=%.2fs load_rate=%.2f GB/s/rank",
-            st[0], st[1], st[2], st[1] * page_bytes / st[2] / 1e9,
-        )
-        st[3] = now
 
 class LayerLoadingEvent:
     def __init__(self, num_layers: int):
@@ -609,6 +569,7 @@ class HiCacheController:
         """Create and start the four storage workers; their queues must exist.
         The IO worker starts before the sync thread, which reads its handle."""
         self._storage_worker_failures = {}
+        self._start_prefetch_io_pool()
         self.prefetch_thread = self._start_storage_worker(
             "hicache-prefetch", self.prefetch_thread_func
         )
@@ -621,6 +582,27 @@ class HiCacheController:
         self.backup_thread = self._start_storage_worker(
             "hicache-backup", self.backup_thread_func
         )
+
+    def _start_prefetch_io_pool(self) -> None:
+        """Start the pool the IO worker reads one prefetch's storage batches on
+        when SGLANG_HICACHE_STORAGE_PREFETCH_IO_THREADS > 1 (none at 1)."""
+        threads = max(1, envs.SGLANG_HICACHE_STORAGE_PREFETCH_IO_THREADS.get())
+        if threads == 1:
+            return
+        self._prefetch_io_pool = ThreadPoolExecutor(
+            max_workers=threads, thread_name_prefix="hicache-prefetch-read"
+        )
+        # Operations, pages, busy seconds, last log time.
+        self._prefetch_io_stats = [0, 0, 0.0, time.monotonic()]
+        logger.info(
+            "HiCache storage prefetch: %d parallel batch reads per rank", threads
+        )
+
+    def _stop_prefetch_io_pool(self) -> None:
+        """Shut the pool down once the IO worker that submits to it has exited."""
+        pool, self._prefetch_io_pool = self._prefetch_io_pool, None
+        if pool is not None:
+            pool.shutdown(wait=True)
 
     def _start_storage_worker(self, name: str, target: Callable[[], None]):
         thread = threading.Thread(
@@ -713,6 +695,7 @@ class HiCacheController:
                 alive,
             )
             raise RuntimeError("Failed to stop HiCache storage threads cleanly.")
+        self._stop_prefetch_io_pool()
         if self._storage_worker_failures:
             # The workers are joined, but one of them died: a flush fails the
             # rank here, a detach returns the error and the next tick raises.
@@ -732,6 +715,10 @@ class HiCacheController:
     # A subclass whose attach continues registering host pools after super()
     # returns fires on_host_pools_registered() itself, once.
     _registers_host_pools_after_super_attach = False
+
+    # Runs the storage batches of one prefetch in parallel; started and shut
+    # down with the storage workers (_start_prefetch_io_pool).
+    _prefetch_io_pool: Optional[ThreadPoolExecutor] = None
 
     def attach_storage_backend(
         self,
@@ -1499,20 +1486,22 @@ class HiCacheController:
         return positions[hits] if hits < len(positions) else len(hash_values)
 
     def _page_transfer(self, operation: PrefetchOperation) -> int:
-        # msfp kvpool-l3-pario: issue the L3 batches of one operation on a small
-        # thread pool (the Mooncake batch_get_into call releases the GIL), so one
-        # rank keeps several 32 MiB reads in flight instead of one. Acks are still
+        # With the prefetch IO pool, issue the storage batches of one operation
+        # on it (the Mooncake batch_get_into call releases the GIL), so one rank
+        # keeps several 32 MiB reads in flight instead of one. Acks are still
         # emitted one per batch, in batch order, with the same cumulative
         # completed_tokens as the serial loop: a batch after the first incomplete
         # one never counts. Batches already in flight past a miss may write host
         # pages beyond the completed region; those pages belong to this operation
         # and are released only after its completed_req ack, which waits for them.
-        n = _msfp_pario_threads()
-        if n > 1 and len(operation.hash_value) > STORAGE_BATCH_SIZE:
-            return self._page_transfer_pario(operation, n)
+        pool = self._prefetch_io_pool
+        if pool is not None and len(operation.hash_value) > STORAGE_BATCH_SIZE:
+            return self._page_transfer_parallel(operation, pool)
         return self._page_transfer_serial(operation)
 
-    def _page_transfer_pario(self, operation: PrefetchOperation, n: int) -> int:
+    def _page_transfer_parallel(
+        self, operation: PrefetchOperation, pool: ThreadPoolExecutor
+    ) -> int:
         t0 = time.perf_counter()
         prefix_keys = operation.prefix_keys
         kv_derived_transfers = [
@@ -1561,7 +1550,6 @@ class HiCacheController:
                     stop_at[0] = min(stop_at[0], j)
             return hit
 
-        pool = _msfp_pario_pool(self, n)
         futures = [pool.submit(run, j) for j in range(len(batches))]
         all_success = True
         completed_pages = 0
@@ -1588,8 +1576,24 @@ class HiCacheController:
                     operation=operation,
                 )
             )
-        _msfp_pario_account(self, completed_pages, time.perf_counter() - t0)
+        self._account_prefetch_io(completed_pages, time.perf_counter() - t0)
         return completed_pages
+
+    def _account_prefetch_io(self, pages: int, seconds: float) -> None:
+        """Count one parallel prefetch read; log the totals at most every 60 s."""
+        stats = self._prefetch_io_stats
+        stats[0] += 1
+        stats[1] += pages
+        stats[2] += seconds
+        now = time.monotonic()
+        if now - stats[3] >= 60.0 and stats[2] > 0:
+            logger.info(
+                "HiCache storage prefetch: ops=%d pages=%d busy=%.2fs",
+                stats[0],
+                stats[1],
+                stats[2],
+            )
+            stats[3] = now
 
     def _page_transfer_serial(self, operation: PrefetchOperation) -> int:
         # Transfer batch by batch
@@ -1665,7 +1669,7 @@ class HiCacheController:
 
         Here, "batch" means a single unit of L3 read, not a "batch" in model forward.
 
-        With skip_sidecar_after_stop (msfp kvpool-l3-pario batches), a stop event
+        With skip_sidecar_after_stop (parallel prefetch batches), a stop event
         or termination seen after the KV read skips the KV-derived sidecar read
         and the batch counts as incomplete (0 hits).
         """

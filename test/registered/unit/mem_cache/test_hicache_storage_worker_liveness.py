@@ -2,7 +2,6 @@
 ack sequence, a worker that died fails its rank loudly in the next tick, and a
 stop drains in lockstep without backend calls."""
 
-import os
 import tempfile
 import threading
 import time
@@ -15,6 +14,7 @@ from unittest.mock import Mock, patch
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.managers import cache_controller
 from sglang.srt.managers.cache_controller import HiCacheController, PrefetchOperation
 from sglang.srt.mem_cache.base_prefix_cache import CacheRequestHandle
@@ -198,9 +198,6 @@ def _two_rank_stop_drains_in_flight_transfers(rank, rendezvous):
     same ack sequence for W and X (no backend read after the event, the
     queued X taken and acked on rank 1), both sync threads reduce them all,
     and both stops succeed."""
-    # The read order below is the serial batch loop's; parallel L3 batches of one
-    # operation start together, so pin the serial loop.
-    os.environ["SGLANG_MSFP_L3_PARIO"] = "1"
     _init_two_ranks(rank, rendezvous)
     sync_group = torch.distributed.new_group(ranks=[0, 1], backend="gloo")
     try:
@@ -226,7 +223,10 @@ def _two_rank_stop_drains_in_flight_transfers(rank, rendezvous):
             return op
 
         with patch.object(cache_controller, "STORAGE_BATCH_SIZE", 1):
-            cc._start_storage_worker_threads()
+            # The read order below is the serial batch loop's; parallel batches
+            # of one operation start together, so pin the serial loop.
+            with envs.SGLANG_HICACHE_STORAGE_PREFETCH_IO_THREADS.override(1):
+                cc._start_storage_worker_threads()
             cc.prefetch_buffer.put(operation("w"))
             cc.prefetch_buffer.put(operation("x"))
             assert entered.wait(30)
@@ -273,7 +273,6 @@ def _two_rank_parallel_stop_drains_in_flight_batches(rank, rendezvous):
     batch waits in the pool queue. Those queued batches and X on rank 1 issue
     no backend read, the two in-flight batches still count, both ranks
     publish the same per-batch and completion acks, and both stops succeed."""
-    os.environ["SGLANG_MSFP_L3_PARIO"] = "2"
     _init_two_ranks(rank, rendezvous)
     sync_group = torch.distributed.new_group(ranks=[0, 1], backend="gloo")
     cc = None
@@ -287,7 +286,11 @@ def _two_rank_parallel_stop_drains_in_flight_batches(rank, rendezvous):
         def page_get(operation, hashes, host_indices, extra_info=None):
             with reads_lock:
                 reads.append(
-                    (operation.request_id, tuple(hashes), cc.storage_stop_event.is_set())
+                    (
+                        operation.request_id,
+                        tuple(hashes),
+                        cc.storage_stop_event.is_set(),
+                    )
                 )
             if operation.request_id == gated and hashes[0] in ("h0", "h1"):
                 entered.release()
@@ -307,7 +310,8 @@ def _two_rank_parallel_stop_drains_in_flight_batches(rank, rendezvous):
             return op
 
         with patch.object(cache_controller, "STORAGE_BATCH_SIZE", 1):
-            cc._start_storage_worker_threads()
+            with envs.SGLANG_HICACHE_STORAGE_PREFETCH_IO_THREADS.override(2):
+                cc._start_storage_worker_threads()
             cc.prefetch_buffer.put(operation("w"))
             cc.prefetch_buffer.put(operation("x"))
             # Both pool threads are inside a gated read, so h2 is still queued.
@@ -353,9 +357,8 @@ def _two_rank_parallel_stop_drains_in_flight_batches(rank, rendezvous):
             ("x", None, True),
         ], agreed
     finally:
-        pool = getattr(cc, "_msfp_pario_executor", None)
-        if pool is not None:
-            pool.shutdown(wait=True)
+        if cc is not None:
+            cc._stop_prefetch_io_pool()
         torch.distributed.destroy_process_group()
 
 
@@ -366,7 +369,6 @@ def _two_rank_parallel_stop_skips_sidecar_reads(rank, rendezvous):
     stop, so their indexer reads are skipped and both batches count as
     incomplete. No sidecar read follows the stop and both ranks publish the
     shorter prefix (one page)."""
-    os.environ["SGLANG_MSFP_L3_PARIO"] = "2"
     _init_two_ranks(rank, rendezvous)
     sync_group = torch.distributed.new_group(ranks=[0, 1], backend="gloo")
     cc = None
@@ -406,7 +408,8 @@ def _two_rank_parallel_stop_skips_sidecar_reads(rank, rendezvous):
         op.host_indices = torch.arange(3 * PAGE)
 
         with patch.object(cache_controller, "STORAGE_BATCH_SIZE", 1):
-            cc._start_storage_worker_threads()
+            with envs.SGLANG_HICACHE_STORAGE_PREFETCH_IO_THREADS.override(2):
+                cc._start_storage_worker_threads()
             cc.prefetch_buffer.put(op)
             if rank == 0:
                 # All three indexer reads issued (nothing after them checks stop).
@@ -441,15 +444,15 @@ def _two_rank_parallel_stop_skips_sidecar_reads(rank, rendezvous):
             ("s", None, True),
         ], agreed
     finally:
-        pool = getattr(cc, "_msfp_pario_executor", None)
-        if pool is not None:
-            pool.shutdown(wait=True)
+        if cc is not None:
+            cc._stop_prefetch_io_pool()
         torch.distributed.destroy_process_group()
 
 
 def _gated_parallel_batches(cls, trigger):
     """One three-batch operation with a KV-derived (indexer) pool through the
-    parallel L3 loop (PARIO=2, one page per batch) and the real batch helper.
+    parallel loop (two prefetch IO threads, one page per batch) and the real
+    batch helper.
     With a trigger ("stop" or "terminate"), the KV reads of h0 and h1 block,
     h2 waits in the pool queue, and the trigger fires before they return.
     Returns the sorted KV reads and sidecar reads (keys, stopped-or-terminated
@@ -457,9 +460,7 @@ def _gated_parallel_batches(cls, trigger):
     cc = _controller(cls)
     entered, release = threading.Semaphore(0), threading.Event()
     lock, kv_reads, sidecar_reads = threading.Lock(), [], []
-    indexer = [
-        PoolTransfer(name=PoolName.INDEXER, indices_from_pool=PoolName.KV)
-    ]
+    indexer = [PoolTransfer(name=PoolName.INDEXER, indices_from_pool=PoolName.KV)]
     if cls is HybridCacheController:
         cc.mem_pool_host = SimpleNamespace(layout_lease=nullcontext)
         cc._sync_trailing_keys = lambda *_: None
@@ -492,9 +493,9 @@ def _gated_parallel_batches(cls, trigger):
 
     cc.page_get_func = page_get
     cc.storage_backend = SimpleNamespace(batch_get_v2=batch_get_v2)
-    with patch.dict(os.environ, {"SGLANG_MSFP_L3_PARIO": "2"}), patch.object(
-        cache_controller, "STORAGE_BATCH_SIZE", 1
-    ):
+    with envs.SGLANG_HICACHE_STORAGE_PREFETCH_IO_THREADS.override(2):
+        cc._start_prefetch_io_pool()
+    with patch.object(cache_controller, "STORAGE_BATCH_SIZE", 1):
         worker = threading.Thread(target=cc._page_transfer, args=(op,), daemon=True)
         worker.start()
         if trigger is not None:
@@ -506,7 +507,7 @@ def _gated_parallel_batches(cls, trigger):
             release.set()
         worker.join(timeout=30)
     assert not worker.is_alive()
-    cc._msfp_pario_executor.shutdown(wait=True)
+    cc._stop_prefetch_io_pool()
     acks = []
     while not cc.prefetch_sync_queue.empty():
         acks.append(cc.prefetch_sync_queue.get_nowait())
