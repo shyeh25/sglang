@@ -80,18 +80,11 @@ def apply_muse_spark_env_defaults(server_args: Any) -> None:
             "is enabled: the Muse Spark Hopper kernels are not batch-invariant."
         )
     sm90 = get_platform().is_sm90 and envs.SGLANG_MUSE_SPARK_HOPPER_KERNELS.get()
-    # With --enable-nvidia-megakernel, the variables the flag sets for the spec
-    # (FLAG_SETS_ENV) are left to it: it sets one only while it is unset.
-    flag_env = frozenset()
-    if cfg.enable_nvidia_megakernel:
-        from sglang.srt.kernel_plugins.nvidia.binding import flag_env_names
-
-        flag_env = flag_env_names(hf_config)
     applied = []
     for field, value in MUSE_SPARK_ENV_DEFAULTS + (
         MUSE_SPARK_SM90_ENV_DEFAULTS if sm90 else ()
     ):
-        if not field.is_set() and field.name not in flag_env:
+        if not field.is_set():
             field.set(value)
             applied.append(f"{field.name}={value}")
     if (
@@ -107,7 +100,6 @@ def apply_muse_spark_env_defaults(server_args: Any) -> None:
     if (
         cfg.quantization == "modelopt_fp4"
         and not envs.SGLANG_FLASHINFER_NVFP4_PER_TOKEN_ACTIVATION.is_set()
-        and envs.SGLANG_FLASHINFER_NVFP4_PER_TOKEN_ACTIVATION.name not in flag_env
     ):
         envs.SGLANG_FLASHINFER_NVFP4_PER_TOKEN_ACTIVATION.set(True)
         applied.append("SGLANG_FLASHINFER_NVFP4_PER_TOKEN_ACTIVATION=True")

@@ -1003,16 +1003,6 @@ def set_flag_env(spec: Optional[MegakernelSpec]) -> list[str]:
     return names
 
 
-def flag_env_names(hf_config: Any) -> frozenset[str]:
-    """The variables of FLAG_SETS_ENV the flag sets for this model's spec: a
-    model's environment defaults, which resolve before the flag, leave these
-    unset with the flag on, so the spec's value applies."""
-    spec, _ = find_spec(architectures=hf_config.architectures, isa=device_isa())
-    if spec is None:
-        return frozenset()
-    return frozenset(spec.requires.env) & FLAG_SETS_ENV
-
-
 def handle_nvidia_megakernel(server_args: Any) -> None:
     """Resolution step: fail before the weights load when the flag cannot be served,
     listing every reason. The model processes, started after it, inherit what it sets

@@ -34,15 +34,7 @@ EAGLE_DRAFT_CAPTURE_CHECK = True
 # The variables of Requirements.env that the flag sets to the spec's value when they
 # are unset, at argument resolution: SGLang reads each only when a model is built, in
 # the model processes started after it. A value the user set is kept and checked.
-# A model's environment defaults (muse_spark_hook) leave a variable the flag sets for
-# the served spec to the flag (binding.flag_env_names). Argument resolution reads the
-# NVFP4 per-token activation only to refuse True; the model reads it at load.
-FLAG_SETS_ENV = frozenset(
-    {
-        "SGLANG_ENABLE_EMBED_REPLICATION",
-        "SGLANG_FLASHINFER_NVFP4_PER_TOKEN_ACTIVATION",
-    }
-)
+FLAG_SETS_ENV = frozenset({"SGLANG_ENABLE_EMBED_REPLICATION"})
 
 
 class Feature(enum.Enum):

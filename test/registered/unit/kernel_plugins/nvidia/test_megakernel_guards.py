@@ -114,30 +114,7 @@ class TestFlagSetsEnv(CustomTestCase):
         self.assertNotIn("SGLANG_DSA_TOPK_BROADCAST", os.environ)
 
     def test_the_flag_sets_only_variables_read_when_a_model_is_built(self):
-        self.assertEqual(
-            registry.FLAG_SETS_ENV,
-            {REPLICATION, "SGLANG_FLASHINFER_NVFP4_PER_TOKEN_ACTIVATION"},
-        )
-
-    def test_flag_env_names_are_those_the_spec_requires(self):
-        """A model's environment defaults leave these to the flag."""
-        hf_config = SimpleNamespace(architectures=[ARCH], model_type="fake")
-        for path, expected in (
-            ("_fakes:REPLICATED", {REPLICATION}),
-            # SGLANG_DSA_TOPK_BROADCAST is required but not in FLAG_SETS_ENV
-            ("_fakes:REPLICATED_AND_BROADCAST", {REPLICATION}),
-            ("_fakes:SPEC", set()),
-        ):
-            registry._REGISTRY.clear()
-            registry.register(architecture=ARCH, path=path)
-            with (
-                self.subTest(path=path),
-                patch.object(binding, "device_isa", return_value=ISA),
-            ):
-                self.assertEqual(binding.flag_env_names(hf_config), expected)
-        registry._REGISTRY.clear()
-        with patch.object(binding, "device_isa", return_value=ISA):
-            self.assertEqual(binding.flag_env_names(hf_config), set())
+        self.assertEqual(registry.FLAG_SETS_ENV, {REPLICATION})
 
 
 if __name__ == "__main__":
