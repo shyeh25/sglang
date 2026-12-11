@@ -612,7 +612,6 @@ POSITIONAL_FIELD_ORDER = (
     "shortest_prefill_small_bypass_tokens",
     "shortest_prefill_age_cap_s",
     "shortest_prefill_hard_age_cap_s",
-    "enable_scheduler_async_logging",
     "hicache_load_block_quota",
     "enable_swa_tail_window_protection",
     "prefill_long_chunk_seconds",
