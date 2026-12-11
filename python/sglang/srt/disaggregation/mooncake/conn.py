@@ -237,10 +237,6 @@ def _maxt_total_heads(*, st, src_item, dst_item, tokens_per_item, src_tp, dst_tp
     return ok[0]
 
 
-# XFER-2 room shard: queue a room's chunks by bootstrap room, not by the decode session port sum.
-_X2_ROOM_SHARD = os.environ.get("XFER2_ROOM_SHARD", "0") == "1"
-
-
 _REPLICATED_STATE_TYPES = frozenset(
     {
         StateType.QSA_PENDING,
@@ -3802,9 +3798,6 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 dp_rank=self.attn_dp_rank,
             )
 
-        if worker_index == 0:
-            # Engage line: one per P rank.
-            logger.warning("XFER-2 intake: ENABLED roomshard=%d", int(_X2_ROOM_SHARD))
         while True:
             kv_chunk: Optional[TransferKVChunk] = None
             try:
@@ -4565,17 +4558,6 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         dst_infos = self.transfer_infos[kv_chunk.room].keys()
         session_port_sum = sum(int(session.rsplit(":", 1)[1]) for session in dst_infos)
         shard_idx = session_port_sum % len(self.transfer_queues)
-        # XFER-2: shard by room so one P rank's rooms use every worker thread (TP-up: every room has the
-        # same D sessions, so the port sum put them all on one thread). Per-room chunk order is kept.
-        bootstrap_room = kv_chunk.room
-        x2s = self.__dict__.setdefault("_x2_room_shard", {})
-        if bootstrap_room not in x2s:
-            x2s[bootstrap_room] = (
-                bootstrap_room % len(self.transfer_queues) if _X2_ROOM_SHARD else shard_idx
-            )
-        shard_idx = x2s[bootstrap_room]
-        if kv_chunk.is_last_chunk:
-            x2s.pop(bootstrap_room, None)
         self.transfer_queues[shard_idx].put(kv_chunk)
 
     def get_session_id(self):
