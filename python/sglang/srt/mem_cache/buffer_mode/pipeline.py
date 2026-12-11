@@ -62,6 +62,11 @@ from sglang.srt.mem_cache.unified_cache.components import (
     CacheTransferPhase,
     ComponentType,
 )
+from sglang.srt.mem_cache.unified_cache.swa_storage_retention import (
+    RemovedWindowPages,
+    SwaStorageWindowRetention,
+    window_pages,
+)
 from sglang.srt.mem_cache.unified_cache.unified_tree_core_interface import (
     BufferBackupSnapshot,
     BufferBackupState,
@@ -93,17 +98,10 @@ import os as _msfp_os
 import time as _msfp_time
 from collections import OrderedDict as _MsfpOrderedDict
 
-# msfp kvpool-cap (KVPOOL-2), lever (b) P6/P7: SGLANG_MSFP_SWA_PRUNE=1 deletes L3
-# SWA window pages that are two chain generations old (a window superseded by a
-# child window that has itself been superseded), so only the current and the
-# previous window of each chain stay in the pool. A divergence inside the last
-# node then still falls back to the previous window. Pure cache policy (Q1).
-_MSFP_SWA_PRUNE = _msfp_os.environ.get("SGLANG_MSFP_SWA_PRUNE", "0") == "1"
-_MSFP_SWA_PRUNE_MAX = int(_msfp_os.environ.get("SGLANG_MSFP_SWA_PRUNE_MAX", "60000"))
-_MSFP_SWA_PRUNE_LOG_S = 60.0
+_MSFP_EXCL_LOG_S = 60.0
 # msfp kvpool-excl (KVPOOL-4): SGLANG_MSFP_L3_EXCL=1 makes the L3 pool exclusive of
 # the device tier for Full KV. Insert-time write-through stages only the SWA /
-# window pools (tips, with SGLANG_MSFP_SWA_PRUNE); a node's Full KV (and its KV
+# window pools (tips, with SGLANG_HICACHE_STORAGE_SWA_WINDOWS_PER_PATH); a node's Full KV (and its KV
 # sidecars, e.g. the draft pool) is written when the device evicts it
 # (UnifiedRadixCache._msfp_excl_pre_evict), so L3 holds what the device dropped
 # instead of a second copy of what it holds. A parent still resident on the
@@ -117,15 +115,6 @@ _MSFP_L3_EXCL = _msfp_os.environ.get("SGLANG_MSFP_L3_EXCL", "0") == "1"
 # freed slots before the copy has read them. The ack and the L3 put are then
 # handled by the normal writing_check poll. Default off (v1 blocking drain).
 _MSFP_L3_EXCL_ASYNC = _msfp_os.environ.get("SGLANG_MSFP_L3_EXCL_ASYNC", "0") == "1"
-# kvpool-excl tips v2: SGLANG_MSFP_SWA_PRUNE_NOREWRITE=1 (with SGLANG_MSFP_SWA_PRUNE=1)
-# remembers the window pages the prune deleted and treats them as covered for
-# backup admission, so a later hit through that (still device-resident) node does
-# not re-write the window the prune just removed (measured 12-03: pruned 115-131
-# GB = the extra SWA written vs control, i.e. v1 prune was undone by re-backup).
-# Lookups still see the pages as absent (a match ending at a pruned node misses
-# its window and recomputes). Pure cache placement (Q1).
-_MSFP_SWA_PRUNE_NOREWRITE = _msfp_os.environ.get("SGLANG_MSFP_SWA_PRUNE_NOREWRITE", "0") == "1"
-_MSFP_SWA_PRUNED_MAX = int(_msfp_os.environ.get("SGLANG_MSFP_SWA_PRUNED_MAX", "1000000"))
 # kvpool-excl v1.2 (KVPOOL-6): SGLANG_MSFP_L3_EXCL_NOFENCE=1 stages only the
 # victim's own intents (every pool), copies them on a dedicated high-priority D2H
 # stream without the forward-stream fence, and drains only those acks (v1 waited on
@@ -159,18 +148,6 @@ _MSFP_L3_REWRITE_RESERVE = float(_msfp_os.environ.get("SGLANG_MSFP_L3_REWRITE_RE
 # <prefix>.<pid>.jsonl, so an offline census (kvpool7/l3orphan.py) can join the
 # master's key listing with chain links and count resident Full that no live window reaches.
 _MSFP_L3RES_CHAINLOG = _msfp_os.environ.get("SGLANG_MSFP_L3RES_CHAINLOG", "")
-# kvpool-l3res v1.3 window GC (with SGLANG_MSFP_SWA_PRUNE=1): SGLANG_MSFP_L3_WINGC=K keeps
-# the newest K SWA windows per root-to-node path in L3. On each new window ack the
-# prune walks the node's ancestor page hashes (tree_core.get_prefix_hash_values,
-# backend-neutral), finds every recorded window ending on that path, keeps the
-# nearest K-1 plus the new one and deletes the rest (minus pages inside the kept
-# windows). The stock prune only deletes the grandparent through parent-last-hash
-# links, which rarely link (12-03: 1.5k of 8.8k windows). Windows on sibling
-# branches are untouched. A match ending at a deleted window's end misses its window
-# and falls back to a shallower or deeper one. Pure cache placement (Q1). Falls back to
-# the stock grandparent prune when the node is gone. 0 = stock prune.
-_MSFP_L3_WINGC = int(_msfp_os.environ.get("SGLANG_MSFP_L3_WINGC", "0"))
-_MSFP_L3_WINGC_SCAN = int(_msfp_os.environ.get("SGLANG_MSFP_L3_WINGC_SCAN", "65536"))
 # Prefetch declines log under the cache's category, with its other outcomes.
 prefetch_logger = logging.getLogger("sglang.srt.mem_cache.unified_radix_cache")
 
@@ -503,6 +480,18 @@ class BufferModePipeline:
     # Opt-in: a backup stores only the SWA window ending at its node, the one
     # a prefetch ending there restores, instead of the node's every SWA page.
     _swa_tail_only: bool = False
+    # SGLANG_HICACHE_STORAGE_SWA_WINDOWS_PER_PATH, installed by the cache. Storage
+    # outlives a cache reset, so neither this nor the removed pages reset.
+    swa_window_retention: Optional[SwaStorageWindowRetention] = None
+    _removed_window_pages: Optional[RemovedWindowPages] = None
+
+    @property
+    def removed_window_pages(self) -> RemovedWindowPages:
+        """Window pages removed from storage on purpose (window retention, and
+        the Atrium overlay's window GC)."""
+        if self._removed_window_pages is None:
+            self._removed_window_pages = RemovedWindowPages()
+        return self._removed_window_pages
 
     def reset(self) -> None:
         # Load pipeline: hits awaiting a staging grant (park-and-retry),
@@ -760,15 +749,9 @@ class BufferModePipeline:
             return False
         if beliefs.covered(keys):
             return True
-        pruned = getattr(self, "_msfp_swa_pruned", None)
-        if pruned and pool != PoolName.KV:
-            missing = [k for k in keys if (pool, k) not in pruned]
-            if len(missing) < len(keys):
-                st = self._msfp_swa_stats
-                if st is not None and len(st) > 4:
-                    st[4] += 1
-                return not missing or beliefs.covered(missing)
-        return False
+        # Window pages removed from storage on purpose count as covered.
+        removed = self._removed_window_pages
+        return removed is not None and removed.covers(pool, keys, beliefs)
 
     def _msfp_rw_is_kv_pool(self, pool: PoolName) -> bool:
         """kvpool-l3res: the KV pool or a sidecar indexed by it (e.g. the draft pool)."""
@@ -1433,7 +1416,7 @@ class BufferModePipeline:
         if drain_s > mx:
             self._msfp_excl_max_s = mx = drain_s
         now = _msfp_time.monotonic()
-        if now - st[5] >= _MSFP_SWA_PRUNE_LOG_S:
+        if now - st[5] >= _MSFP_EXCL_LOG_S:
             st[5] = now
             c = self._msfp_excl_v12
             logger.info(
@@ -1799,157 +1782,25 @@ class BufferModePipeline:
             )
         return list(merged.values())
 
-    def _msfp_swa_prune(self, entry, written_pages, beliefs) -> None:
-        """Lever (b): record the SWA window each chain end holds in L3; on a new
-        window, delete the window two generations up (minus pages still inside
-        the two newest windows). Rank-deterministic: every rank sees the same
-        acks and deletes its own rank-suffixed keys."""
-        intent = entry.intent
-        pool = intent.pool
-        comps = {c.pool_name: c for c in self._swa_components()}
-        comp = comps.get(pool)
-        if comp is None:
+    def _retain_swa_windows(self, entry, written_pages, beliefs) -> None:
+        """SGLANG_HICACHE_STORAGE_SWA_WINDOWS_PER_PATH at a window pool's write ack."""
+        pool = entry.intent.pool
+        component = next(
+            (c for c in self._swa_components() if c.pool_name == pool), None
+        )
+        if component is None:
             return
-        snap = intent.snapshot
         written = entry.keys_by_pool.get(pool) or []
         if written_pages is not None:
             written = written[:written_pages]
-        if not written or not snap.hash_values:
-            return
-        page = self._cache.page_size
-        win = -(-int(comp.sliding_window_size) // page) + 1
-        rec = getattr(self, "_msfp_swa_rec", None)
-        if rec is None:
-            rec = self._msfp_swa_rec = _MsfpOrderedDict()
-            self._msfp_swa_stats = [0, 0, 0, _msfp_time.monotonic(), 0]
-        st = self._msfp_swa_stats
-        parent_key = (pool, snap.parent_last_hash) if snap.parent_last_hash else None
-        parent = rec.get(parent_key) if parent_key is not None else None
-        parent_pages = parent[0] if parent is not None else []
-        # Window ending at this node's end, over pages known to be in L3.
-        known = set(written)
-        known.update(parent_pages)
-        path_tail = list(parent_pages) + list(snap.hash_values)
-        window = [h for h in path_tail[-win:] if h in known]
-        mine = list(dict.fromkeys(list(written) + window))
-        end_key = (pool, snap.hash_values[-1])
-        rec[end_key] = (mine, parent_key)
-        rec.move_to_end(end_key)
-        st[0] += 1
-        dead = []
-        gc_done = False
-        if _MSFP_L3_WINGC > 0:
-            gc_done = self._msfp_wingc(pool, snap, end_key, mine, rec, dead)
-        if not gc_done and parent is not None and parent[1] is not None:
-            grand = rec.pop(parent[1], None)
-            if grand is not None:
-                keep = set(window)
-                keep.update(parent_pages)
-                dead = [h for h in grand[0] if h not in keep]
-                # the grandparent's own parent link is dropped with it
-        while len(rec) > _MSFP_SWA_PRUNE_MAX:
-            rec.popitem(last=False)
-            st[2] += 1
-        if dead:
-            backend = getattr(self._cache.cache_controller, "storage_backend", None)
-            for _ in range(3):
-                if backend is None or hasattr(backend, "msfp_remove_pool_pages"):
-                    break
-                backend = getattr(backend, "_backend", None)
-            remover = getattr(backend, "msfp_remove_pool_pages", None)
-            if remover is not None:
-                beliefs.pool(pool).invalidate_beyond(dead, 0)
-                remover(pool, dead)
-                st[1] += len(dead)
-                if _MSFP_SWA_PRUNE_NOREWRITE:
-                    pr = getattr(self, "_msfp_swa_pruned", None)
-                    if pr is None:
-                        pr = self._msfp_swa_pruned = _MsfpOrderedDict()
-                    for h in dead:
-                        pr[(pool, h)] = None
-                    while len(pr) > _MSFP_SWA_PRUNED_MAX:
-                        pr.popitem(last=False)
-        now = _msfp_time.monotonic()
-        if now - st[3] >= _MSFP_SWA_PRUNE_LOG_S:
-            st[3] = now
-            logger.info(
-                "msfp kvpool-cap swa prune: windows=%d pages_removed=%d rec=%d rec_dropped=%d win_pages=%d norewrite_hits=%d pruned_set=%d",
-                st[0], st[1], len(rec), st[2], win, st[4] if len(st) > 4 else 0,
-                len(getattr(self, "_msfp_swa_pruned", None) or ()),
-            )
-            g = getattr(self, "_msfp_wingc_stats", None)
-            if g is not None:
-                logger.info(
-                    "msfp kvpool-l3res wingc: k=%d calls=%d fallback=%d windows_found=%d windows_dropped=%d "
-                    "pages_dead=%d scan_pages=%d max_ms=%.2f total_ms=%.1f fork_kept=%d",
-                    _MSFP_L3_WINGC, g[0], g[1], g[2], g[3], g[4], g[5], g[6], g[7], g[8],
-                )
-
-    def _msfp_wingc(self, pool, snap, end_key, mine, rec, dead) -> bool:
-        """kvpool-l3res v1.3 window GC: keep the newest SGLANG_MSFP_L3_WINGC windows on
-        this node's root-to-node path; append the other windows' pages (minus pages in
-        kept windows) to ``dead`` and drop their records. False = node gone (caller
-        falls back to the stock prune)."""
-        g = getattr(self, "_msfp_wingc_stats", None)
-        if g is None:
-            # calls, fallback, windows_found, windows_dropped, pages_dead, scan_pages, max_ms, total_ms, fork_kept
-            g = self._msfp_wingc_stats = [0, 0, 0, 0, 0, 0, 0.0, 0.0, 0]
-        t0 = _msfp_time.perf_counter()
-        g[0] += 1
-        try:
-            anc = self._cache.tree_core.get_prefix_hash_values(snap.node_id)
-        except Exception:  # node evicted / split away before the ack
-            g[1] += 1
-            return False
-        found = []
-        n = 0
-        for h in reversed(anc):  # nearest ancestor first
-            n += 1
-            if n > _MSFP_L3_WINGC_SCAN:
-                break
-            k = (pool, h)
-            if k != end_key and k in rec:
-                found.append(k)
-        g[2] += len(found)
-        g[5] += n
-        keepn = _MSFP_L3_WINGC - 1
-        # Fork guard: a window kept by a live window on another branch (it is within
-        # that branch's newest K) stays; keepers[k] = end keys that kept window k.
-        keepers = getattr(self, "_msfp_wingc_keepers", None)
-        if keepers is None:
-            keepers = self._msfp_wingc_keepers = {}
-        for k in found[:keepn]:
-            keepers.setdefault(k, set()).add(end_key)
-        drop = found[keepn:]
-        if drop:
-            on_path = set(found)
-            on_path.add(end_key)
-            keep = set(mine)
-            for k in found[:keepn]:
-                keep.update(rec[k][0])
-            gone = []
-            for k in drop:
-                others = keepers.get(k)
-                if others and any(x in rec and x not in on_path for x in others):
-                    keep.update(rec[k][0])
-                    g[8] += 1
-                    continue
-                gone.append(k)
-            seen = set()
-            for k in gone:
-                keepers.pop(k, None)
-                for h in rec.pop(k)[0]:
-                    if h not in keep and h not in seen:
-                        seen.add(h)
-                        dead.append(h)
-            g[3] += len(gone)
-            g[4] += len(seen)
-        if len(keepers) > 2 * len(rec) + 4096:
-            self._msfp_wingc_keepers = {k: v for k, v in keepers.items() if k in rec}
-        dt = (_msfp_time.perf_counter() - t0) * 1e3
-        g[6] = max(g[6], dt)
-        g[7] += dt
-        return True
+        self.swa_window_retention.on_window_written(
+            pool,
+            entry.intent.snapshot,
+            written,
+            window_pages(component, self._cache.page_size),
+            self._cache.tree_core,
+            beliefs,
+        )
 
     def finish_storage_write_ack(
         self, operation_id: int, written_pages: Optional[int] = None
@@ -1969,15 +1820,19 @@ class BufferModePipeline:
             pool_beliefs = beliefs.pool(pool)
             pool_beliefs.add(keys if written_pages is None else keys[:written_pages])
             pool_beliefs.untrack_inflight(keys)
-        if _MSFP_SWA_PRUNE:
+        if self.swa_window_retention is not None:
             try:
-                self._msfp_swa_prune(entry, written_pages, beliefs)
+                self._retain_swa_windows(entry, written_pages, beliefs)
             except Exception as e:  # never break the ack path
-                logger.warning("msfp kvpool-cap swa prune failed: %r", e)
+                logger.warning("SWA storage window retention failed: %r", e)
         if _msfp_atr.ON:
             try:
                 _msfp_atr.on_storage_ack(
-                    self, entry, written_pages, beliefs, _MSFP_SWA_PRUNE_NOREWRITE
+                    self,
+                    entry,
+                    written_pages,
+                    beliefs,
+                    self.swa_window_retention is not None,
                 )
             except Exception as e:  # never break the ack path
                 logger.warning("msfp kvpool-atrium ack failed: %r", e)

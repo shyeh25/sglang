@@ -90,6 +90,10 @@ from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.storage_events import StorageEventReducer, page_rows
 from sglang.srt.mem_cache.storage_key_binding import storage_key_to_event_hashes
+from sglang.srt.mem_cache.storage_maintenance import (
+    StorageMaintenance,
+    StorageTouchOnHit,
+)
 from sglang.srt.mem_cache.storage_prefetch import StoragePrefetchRetries
 from sglang.srt.mem_cache.unified_cache.cache_action import (
     BackupKV,
@@ -116,6 +120,9 @@ from sglang.srt.mem_cache.unified_cache.session_ref_tracker import (
     UnifiedSessionRefTracker,
 )
 from sglang.srt.mem_cache.unified_cache.storage_attachment import StorageAttachment
+from sglang.srt.mem_cache.unified_cache.swa_storage_retention import (
+    build_swa_storage_window_retention,
+)
 from sglang.srt.mem_cache.unified_cache.tree_core_registry import (
     create_tree_core,
     select_tree_core_backend,
@@ -169,14 +176,6 @@ import time as _msfp_time
 # msfp kvpool-l3swa (L3SWA-1): SGLANG_MSFP_L3_SWALOAD=1, see mem_cache/msfp_l3swa.py.
 from sglang.srt.mem_cache import msfp_l3swa as _msfp_l3swa
 
-# msfp kvpool-cap (KVPOOL-2), lever (i): SGLANG_MSFP_L3_TOUCH=<seconds> (0 = off).
-# Mooncake evicts by lease deadline (last put / exist / get). Pages a request hits
-# in device L1 are never queried in L3, so a live lane's L1-resident prefix ages
-# in the pool exactly like dead data and is evicted first once the pool is full.
-# On a device hit, refresh (batch_is_exist = read lease) the L3 objects of the
-# matched path at most once per <seconds> per tree node, on a background thread.
-_MSFP_L3_TOUCH_S = float(_msfp_os.environ.get("SGLANG_MSFP_L3_TOUCH", "0") or 0)
-_MSFP_TOUCH_STATS = [0, 0, 0.0]  # touches, pages, last log
 # msfp kvpool-excl (KVPOOL-4): SGLANG_MSFP_L3_EXCL=1, see buffer_mode/pipeline.py.
 _MSFP_L3_EXCL = _msfp_os.environ.get("SGLANG_MSFP_L3_EXCL", "0") == "1"
 _MSFP_L3_EXCL_ASYNC = _msfp_os.environ.get("SGLANG_MSFP_L3_EXCL_ASYNC", "0") == "1"
@@ -192,14 +191,6 @@ _MSFP_L3_EXCL_NOFENCE = _msfp_os.environ.get("SGLANG_MSFP_L3_EXCL_NOFENCE", "0")
 # sidecars, so both clocks start at eviction. Cache placement only (Q1).
 _MSFP_L3_EXCL_WINTOUCH = _msfp_os.environ.get("SGLANG_MSFP_L3_EXCL_WINTOUCH", "0") == "1"
 
-
-def _msfp_resolve_backend(cc):
-    b = getattr(cc, "storage_backend", None)
-    for _ in range(3):
-        if b is None or hasattr(b, "msfp_touch_pool_pages"):
-            return b
-        b = getattr(b, "_backend", None)
-    return b
 
 T = TypeVar("T")
 
@@ -300,6 +291,22 @@ class UnifiedRadixCache(BasePrefixCache):
     _storage_event_groups: Optional[list] = None
     # Set by the scheduler: whether a retraction backup returns before its copies end.
     nonblocking_retraction_backup: bool = False
+    # SGLANG_HICACHE_STORAGE_TOUCH_INTERVAL; set by init_hicache.
+    storage_touch_on_hit: Optional[StorageTouchOnHit] = None
+    _storage_maintenance: Optional[StorageMaintenance] = None
+
+    @property
+    def storage_maintenance(self) -> StorageMaintenance:
+        """Background removal / touch of stored pages; started on first use."""
+        if self._storage_maintenance is None:
+            self._storage_maintenance = StorageMaintenance(
+                lambda: (
+                    None
+                    if self.cache_controller is None
+                    else self.cache_controller.storage_backend
+                )
+            )
+        return self._storage_maintenance
 
     def __init__(
         self,
@@ -639,6 +646,33 @@ class UnifiedRadixCache(BasePrefixCache):
 
         self.tree_core.kv_events.record_all_cleared()
 
+    def _init_storage_retention(self) -> None:
+        """SGLANG_HICACHE_STORAGE_TOUCH_INTERVAL and
+        SGLANG_HICACHE_STORAGE_SWA_WINDOWS_PER_PATH."""
+        touch_interval = envs.SGLANG_HICACHE_STORAGE_TOUCH_INTERVAL.get()
+        if touch_interval > 0:
+            self.storage_touch_on_hit = StorageTouchOnHit(
+                self, touch_interval, self.storage_maintenance
+            )
+            logger.info(
+                "HiCache storage touch on hit: each node at most every %.1f s",
+                touch_interval,
+            )
+        windows_per_path = envs.SGLANG_HICACHE_STORAGE_SWA_WINDOWS_PER_PATH.get()
+        if windows_per_path > 0 and self.buffer_pipeline is not None:
+            retention = build_swa_storage_window_retention(
+                windows_per_path,
+                self.storage_maintenance,
+                self.buffer_pipeline.removed_window_pages,
+                has_window_component=bool(self.window_slots()),
+            )
+            self.buffer_pipeline.swa_window_retention = retention
+            if retention is not None:
+                logger.info(
+                    "HiCache SWA storage window retention: newest %d windows per path",
+                    windows_per_path,
+                )
+
     def init_hicache(self, server_args: ServerArgs, params: CacheInitParams) -> None:
         """Initialize HiCache infrastructure."""
         self.host_memory_mode = get_memory().hicache_host_memory_mode
@@ -740,6 +774,7 @@ class UnifiedRadixCache(BasePrefixCache):
             )
             if _msfp_l3swa.ENABLED:
                 _msfp_l3swa.engage(self)
+        self._init_storage_retention()
         # State initialization
         if self.buffer_pipeline is not None:
             self.cache_controller.host_write_staged_tokens_fn = lambda: (
@@ -826,61 +861,16 @@ class UnifiedRadixCache(BasePrefixCache):
             return result
         result = self._match_tree(params)
         if (
-            _MSFP_L3_TOUCH_S > 0
+            self.storage_touch_on_hit is not None
             and self.enable_storage
             and params.req is not None
             and result.device_prefix_len > 0
         ):
             try:
-                self._msfp_touch_l3(result)
-            except Exception as e:  # never break matching
-                logger.warning("msfp kvpool-cap l3 touch failed: %r", e)
+                self.storage_touch_on_hit.on_device_hit(result.last_device_node)
+            except Exception as e:  # a lost touch only costs retention
+                logger.warning("HiCache storage touch on hit failed: %r", e)
         return result
-
-    def _msfp_touch_l3(self, result: MatchResult) -> None:
-        backend = _msfp_resolve_backend(self.cache_controller)
-        if backend is None or not hasattr(backend, "msfp_touch_pool_pages"):
-            return
-        tc = self.tree_core
-        node = tc.node_by_id(result.last_device_node)
-        root = tc.root_node
-        now = _msfp_time.monotonic()
-        stale_pages: list = []
-        tail: list = []  # last page hashes of the matched path, deepest first
-        deepest_stale = None
-        while node is not None and node is not root:
-            hv = node.hash_value
-            if hv:
-                if len(tail) < 64:
-                    tail.extend(reversed(hv[-(64 - len(tail)):]))
-                if now - getattr(node, "_msfp_l3t", 0.0) >= _MSFP_L3_TOUCH_S:
-                    node._msfp_l3t = now
-                    stale_pages.extend(hv)
-                    if deepest_stale is None:
-                        deepest_stale = True
-                elif deepest_stale is None:
-                    deepest_stale = False
-            node = node.parent
-        if not stale_pages:
-            return
-        pools = getattr(backend, "registered_pools", {}) or {}
-        backend.msfp_touch_pool_pages(PoolName.KV, stale_pages)
-        if deepest_stale:
-            win_tail = list(reversed(tail))
-            for name in pools:
-                sname = str(getattr(name, "value", name))
-                if name == PoolName.KV:
-                    continue
-                if sname == "swa" or sname.startswith("window") or name == PoolName.DRAFT_SWA:
-                    backend.msfp_touch_pool_pages(name, win_tail[-48:])
-                elif name == PoolName.DRAFT:
-                    backend.msfp_touch_pool_pages(name, stale_pages)
-        st = _MSFP_TOUCH_STATS
-        st[0] += 1
-        st[1] += len(stale_pages)
-        if now - st[2] >= 60.0:
-            st[2] = now
-            logger.info("msfp kvpool-cap l3 touch: touches=%d pages=%d", st[0], st[1])
 
     def _match_tree(self, params: MatchPrefixParams) -> MatchResult:
         if self.disable:
@@ -1707,9 +1697,9 @@ class UnifiedRadixCache(BasePrefixCache):
         """Refresh L3 leases at eviction: a covered victim's Full KV and its KV
         sidecars (TOUCH; its L3 copy is now the only one), and under WINTOUCH
         the victim's tail window in every window pool plus their sidecars.
-        Async (background queue in the Mooncake backend); measurement-safe."""
-        backend = _msfp_resolve_backend(self.cache_controller)
-        if backend is None or not hasattr(backend, "msfp_touch_pool_pages"):
+        Async (StorageMaintenance queue); measurement-safe."""
+        maintenance = self.storage_maintenance
+        if not maintenance.supports("touch"):
             return
         bp = self.buffer_pipeline
         c = bp._msfp_excl_v12
@@ -1717,10 +1707,10 @@ class UnifiedRadixCache(BasePrefixCache):
             own = list(self.tree_core.get_hash_values(node_id) or ())
             specs = list(self.sidecar_pool_specs)
             if covered and _MSFP_L3_EXCL_TOUCH and own:
-                backend.msfp_touch_pool_pages(PoolName.KV, own)
+                maintenance.touch(PoolName.KV, own)
                 for spec in specs:
                     if spec.indices_from_pool == PoolName.KV:
-                        backend.msfp_touch_pool_pages(spec.pool_name, own)
+                        maintenance.touch(spec.pool_name, own)
                 c[5] += len(own)
             if _MSFP_L3_EXCL_WINTOUCH:
                 comps = list(bp._swa_components())
@@ -1736,10 +1726,10 @@ class UnifiedRadixCache(BasePrefixCache):
                     return
                 for comp in comps:
                     pages = tail[-comp.full_window_pages:]
-                    backend.msfp_touch_pool_pages(comp.pool_name, pages)
+                    maintenance.touch(comp.pool_name, pages)
                     for spec in specs:
                         if spec.indices_from_pool == comp.pool_name:
-                            backend.msfp_touch_pool_pages(spec.pool_name, pages)
+                            maintenance.touch(spec.pool_name, pages)
                 c[4] += len(tail)
         except Exception as e:  # measurement only
             logger.warning("msfp kvpool-excl touch failed: %r", e)

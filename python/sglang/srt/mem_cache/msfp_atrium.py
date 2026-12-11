@@ -38,9 +38,9 @@ GC = ON and _E("SGLANG_MSFP_ATRIUM_GC", "1") == "1"
 GC_KEEP = max(1, int(_E("SGLANG_MSFP_ATRIUM_GC_KEEP", "1")))
 GC_ROOT = _E("SGLANG_MSFP_ATRIUM_GC_ROOT", "1") == "1"
 GC_REC_MAX = int(_E("SGLANG_MSFP_ATRIUM_GC_REC_MAX", "400000"))
-# GC'd window pages join kvpool-cap's NOREWRITE pruned set (a later hit through a device-resident node would
-# otherwise re-back-up the window just removed: 115-131 GB measured 12-03). Run with SGLANG_MSFP_SWA_PRUNE=0 so the stock
-# depth-2 prune cannot remove the GC_ROOT window.
+# GC'd window pages join the pipeline's removed-window set (a later hit through a device-resident node would
+# otherwise re-back-up the window just removed: 115-131 GB measured 12-03). Run without
+# SGLANG_HICACHE_STORAGE_SWA_WINDOWS_PER_PATH so the window retention cannot remove the GC_ROOT window.
 GC_NOREWRITE = _E("SGLANG_MSFP_ATRIUM_GC_NOREWRITE", "1") == "1"
 DROPFREE = ON and _E("SGLANG_MSFP_ATRIUM_DROPFREE", "1") == "1"
 VRES = float(_E("SGLANG_MSFP_ATRIUM_VICTIM_RESERVE", "0.25"))
@@ -70,12 +70,13 @@ def _engaged(pl):
 
 
 def _backend(pl):
+    """The Mooncake store under any wrapper (census only)."""
     b = getattr(pl._cache.cache_controller, "storage_backend", None)
     for _ in range(3):
-        if b is None or hasattr(b, "msfp_remove_pool_pages"):
+        if b is None or hasattr(b, "_pool_page_object_keys"):
             break
         b = getattr(b, "_backend", None)
-    return b if b is not None and hasattr(b, "msfp_remove_pool_pages") else None
+    return b if b is not None and hasattr(b, "_pool_page_object_keys") else None
 
 
 def _state(pl):
@@ -86,22 +87,13 @@ def _state(pl):
 
 
 def _remove(pl, beliefs, pool, pages, norewrite):
-    b = _backend(pl)
-    if b is None or not pages:
+    maintenance = pl._cache.storage_maintenance
+    if not pages or not maintenance.supports("remove"):
         return 0
     beliefs.pool(pool).invalidate_beyond(list(pages), 0)
-    b.msfp_remove_pool_pages(pool, list(pages))
+    maintenance.remove(pool, list(pages))
     if norewrite:
-        if pl.__dict__.get("_msfp_swa_stats") is None:  # the pruned-set check (pipeline ~704) bumps st[4]
-            pl._msfp_swa_stats = [0, 0, 0, time.monotonic(), 0]
-        pr = pl.__dict__.get("_msfp_swa_pruned")
-        if pr is None:
-            pr = pl._msfp_swa_pruned = OrderedDict()
-        for h in pages:
-            pr[(pool, h)] = None
-        mx = int(_E("SGLANG_MSFP_SWA_PRUNED_MAX", "1000000"))
-        while len(pr) > mx:
-            pr.popitem(last=False)
+        pl.removed_window_pages.add(pool, list(pages))
     return len(pages)
 
 
@@ -251,8 +243,8 @@ def _census(pl):
     sample = random.sample(items, min(CENSUS_N, len(items)))
     for (pool, h), pages in sample:
         try:
-            kk = b.msfp_pool_keys(PoolName.KV, [h])
-            wk = b.msfp_pool_keys(pool, [pages[0]]) if pages else []
+            kk = b._pool_page_object_keys(PoolName.KV, [h])
+            wk = b._pool_page_object_keys(pool, [pages[0]]) if pages else []
             res = b.store.batch_is_exist(kk[:1] + wk[:1])
         except Exception:
             _C["errors"] += 1
