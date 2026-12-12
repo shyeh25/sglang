@@ -619,6 +619,31 @@ class MuseSpark1xAttention(nn.Module):
         )
         if attn_out is not None:
             return self.o_proj(attn_out)[0]
+        # The Hopper prefill tail's row subset skips the gated_attention hook point.
+        if rows is None:
+            output = self.gated_attention(positions, qkv, forward_batch)
+        else:
+            output = self._gated_attention(positions, qkv, forward_batch, rows)
+        output, _ = self.o_proj(output)
+        return output
+
+    def gated_attention(
+        self,
+        positions: torch.Tensor,
+        qkv: torch.Tensor,
+        forward_batch: ForwardBatch,
+    ) -> torch.Tensor:
+        """The attention between the QKV and output projections, a hook point of the
+        NVIDIA megakernel plugin."""
+        return self._gated_attention(positions, qkv, forward_batch)
+
+    def _gated_attention(
+        self,
+        positions: torch.Tensor,
+        qkv: torch.Tensor,
+        forward_batch: ForwardBatch,
+        rows: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
         split_sizes = [self.q_size, self.kv_size, self.kv_size]
         if self.use_o_gate:
             q, k, v, o_gate = qkv.split(split_sizes + [self.q_size], dim=-1)
@@ -643,9 +668,7 @@ class MuseSpark1xAttention(nn.Module):
         output = self.attn(q, k, v, forward_batch, save_kv_cache=kv_store is None)
         if rows is not None:
             output, o_gate = output[rows], o_gate[rows]
-        output = self._fused_o_norm_gate(output, o_gate)
-        output, _ = self.o_proj(output)
-        return output
+        return self._fused_o_norm_gate(output, o_gate)
 
 
 class MuseSpark1xMLP(nn.Module):

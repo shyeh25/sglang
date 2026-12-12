@@ -311,6 +311,16 @@ class HookRegistry:
         )
 
     @classmethod
+    def hook_counts(cls) -> dict[str, int]:
+        """The number of hooks registered on each target."""
+        return {target: len(hooks) for target, hooks in cls._hooks.items()}
+
+    @classmethod
+    def is_applied(cls, target: str) -> bool:
+        """Whether apply_hooks() has patched the target; later hooks on it never apply."""
+        return target in cls._patched
+
+    @classmethod
     def reset(cls):
         """Reset all hooks and patches. Primarily for testing."""
         cls._hooks.clear()

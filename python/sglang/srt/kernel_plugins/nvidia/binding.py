@@ -57,6 +57,11 @@ from sglang.srt.layers.attention.linear.utils import (
 from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang.srt.plugins import GENERAL_PLUGINS_GROUP
+from sglang.srt.plugins.hook_registry import (
+    HookRegistry,
+    HookSource,
+    _current_plugin_source,
+)
 from sglang.srt.runtime_context import (
     get_context,
     get_device,
@@ -1041,6 +1046,65 @@ def handle_nvidia_megakernel(server_args: Any) -> None:
         logger.info(
             "%s: set %s=%s for %s", FLAG, name, getattr(envs, name).get(), spec.name
         )
+
+
+def install_megakernel_hooks(server_args: Any, *, gpu_id: int) -> None:
+    """Register the served spec's hooks on SGLang's code and apply them; runs in each
+    model process before its workers and model are built, and only with the flag."""
+    if not megakernel_enabled():
+        return
+    archs = model_config_of(server_args).hf_config.architectures
+    if msa_serves(archs):
+        return
+    spec, _ = find_spec(architectures=archs, isa=_process_isa(gpu_id))
+    if spec is None or spec.register_hooks is None:
+        return
+    before = HookRegistry.hook_counts()
+    token = _current_plugin_source.set(_plugin_source())
+    try:
+        spec.register_hooks()
+    finally:
+        _current_plugin_source.reset(token)
+    targets = sorted(
+        target
+        for target, count in HookRegistry.hook_counts().items()
+        if count > before.get(target, 0)
+    )
+    # apply_hooks() skips a patched target, so these hooks would silently not run
+    _refuse(
+        [
+            f"{target} was patched at plugin load, before {spec.name} hooked it"
+            for target in targets
+            if HookRegistry.is_applied(target)
+        ]
+    )
+    HookRegistry.apply_hooks()
+    logger.info(
+        "NVIDIA megakernel: %s hooks %d targets before the model is built",
+        spec.name,
+        len(targets),
+    )
+
+
+def _process_isa(gpu_id: int) -> Optional[str]:
+    """This process's GPU as "sm_<major><minor>", read through NVML before CUDA starts."""
+    from sglang.srt.utils.device import get_device_sm
+
+    sm = get_device_sm(gpu_id)
+    return f"sm_{sm}" if sm else None
+
+
+def _plugin_source() -> HookSource:
+    """The plugin that registers the specs, as the source of the hooks they register."""
+    dist = next(
+        (
+            ep.dist.name
+            for ep in entry_points(group=GENERAL_PLUGINS_GROUP)
+            if ep.name == ENTRY_POINT and ep.dist
+        ),
+        None,
+    )
+    return HookSource(plugin_name=ENTRY_POINT, dist_name=dist)
 
 
 class _InstalledMegakernel(msgspec.Struct, frozen=True):
