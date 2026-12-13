@@ -991,6 +991,14 @@ class Envs:
     # Buffer mode: store only the SWA window ending at each node (what a
     # prefetch ending there restores) instead of every SWA page.
     SGLANG_ENABLE_HICACHE_SWA_TAIL_ONLY_BACKUP = EnvBool(False)
+    # Seconds; > 0 touches (refreshes the retention of, e.g. a Mooncake lease)
+    # the stored pages on the path of a device-tier prefix hit, each tree node at
+    # most once per interval. Needs a storage backend that can touch pages.
+    SGLANG_HICACHE_STORAGE_TOUCH_INTERVAL = EnvFloat(0.0)
+    # Buffer mode on an SWA model: > 0 keeps only the newest this-many SWA
+    # windows of each root-to-node path in the storage backend and removes the
+    # older ones. Needs a storage backend that can remove pages.
+    SGLANG_HICACHE_STORAGE_SWA_WINDOWS_PER_PATH = EnvInt(0)
     SGLANG_HICACHE_NIXL_BACKEND_STORAGE_DIR = EnvStr(None)
     # NIXL plugin to use when --hicache-storage-backend-extra-config marks none
     # active; "auto" lets NIXL pick by priority and availability.
@@ -2969,6 +2977,9 @@ _DEPRECATED_ENVS: Dict[str, _DeprecatedEnv] = {
     "SGLANG_ENABLE_DELAY_SAMPLE": _DeprecatedEnv(
         note="Delayed sampling was removed; it has no replacement."
     ),
+    "SGLANG_MSFP_L3_TOUCH": _DeprecatedEnv(
+        replacement="SGLANG_HICACHE_STORAGE_TOUCH_INTERVAL"
+    ),
 }
 
 
@@ -2995,6 +3006,18 @@ REMOVED_ENVS: Dict[str, str] = {
     "SGLANG_DSV41_ENGRAM_HOST_TABLE_LAYOUT": """pass --engram-config '{"placement": "cpu"}', """
     """adding "replication": "per_node" for the shared layout""",
     "SGLANG_OPT_DSV41_ENGRAM_PEER_SHARDS": """pass --engram-config '{"lookup": "peer_read"}'""",
+    # Replaced by SGLANG_HICACHE_STORAGE_SWA_WINDOWS_PER_PATH.
+    "SGLANG_MSFP_SWA_PRUNE": "set SGLANG_HICACHE_STORAGE_SWA_WINDOWS_PER_PATH=<K> "
+    "(the number of SWA windows each path keeps in storage)",
+    "SGLANG_MSFP_L3_WINGC": "set SGLANG_HICACHE_STORAGE_SWA_WINDOWS_PER_PATH=<K>",
+    "SGLANG_MSFP_SWA_PRUNE_NOREWRITE": "SGLANG_HICACHE_STORAGE_SWA_WINDOWS_PER_PATH "
+    "never writes a removed window back; unset it",
+    "SGLANG_MSFP_SWA_PRUNE_MAX": "SGLANG_HICACHE_STORAGE_SWA_WINDOWS_PER_PATH "
+    "records a fixed number of windows; unset it",
+    "SGLANG_MSFP_SWA_PRUNED_MAX": "SGLANG_HICACHE_STORAGE_SWA_WINDOWS_PER_PATH "
+    "remembers a fixed number of removed pages; unset it",
+    "SGLANG_MSFP_L3_WINGC_SCAN": "SGLANG_HICACHE_STORAGE_SWA_WINDOWS_PER_PATH "
+    "scans a fixed number of ancestor pages; unset it",
     "SGLANG_DISAGGREGATION_SAMPLING_MASK_MAX_TOKENS": "to enable sampling masks "
     "for disaggregated serving, set SGLANG_ENABLE_DISAGG_SAMPLING_MASK=1 and use "
     "the same positive --sampling-mask-max-tokens value on both prefill and "
