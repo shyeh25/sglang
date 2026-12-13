@@ -396,6 +396,10 @@ class MegakernelSpec(msgspec.Struct, frozen=True):
     binding: str = ""
     # The build offers SupportsPrefillBody.
     prefill_graph: bool = False
+    # Registers the spec's hooks on SGLang's own code with HookRegistry, in their
+    # wrapping order; called once per model process with the flag on, before any
+    # worker or model is built.
+    register_hooks: Optional[Callable[[], None]] = None
 
 
 # HF architecture -> the "module:attribute" path of its spec
