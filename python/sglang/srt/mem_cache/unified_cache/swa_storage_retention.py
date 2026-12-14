@@ -78,6 +78,9 @@ class RemovedWindowPages:
     def __len__(self) -> int:
         return len(self._pages)
 
+    def __contains__(self, pool_page: tuple[PoolName, str]) -> bool:
+        return pool_page in self._pages
+
     def clear(self) -> None:
         self._pages.clear()
 
@@ -183,7 +186,7 @@ class SwaStorageWindowRetention:
         while len(windows) > MAX_RECORDED_WINDOWS:
             windows.popitem(last=False)
             self.stats["records_dropped"] += 1
-        if dead and self._maintenance.supports_remove():
+        if dead and self._maintenance.supports("remove"):
             beliefs.pool(pool).invalidate_beyond(dead, 0)
             if self._removes_pool(pool):
                 self._maintenance.remove(pool, dead)

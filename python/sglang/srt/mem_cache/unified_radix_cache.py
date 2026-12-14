@@ -92,7 +92,10 @@ from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.storage_events import StorageEventReducer, page_rows
 from sglang.srt.mem_cache.storage_key_binding import storage_key_to_event_hashes
-from sglang.srt.mem_cache.storage_maintenance import StorageMaintenance
+from sglang.srt.mem_cache.storage_maintenance import (
+    StorageMaintenance,
+    StorageTouchOnHit,
+)
 from sglang.srt.mem_cache.storage_prefetch import StoragePrefetchRetries
 from sglang.srt.mem_cache.unified_cache.cache_action import (
     BackupKV,
@@ -316,11 +319,13 @@ class UnifiedRadixCache(BasePrefixCache):
     # Set by the scheduler: whether a retraction backup returns before its copies end.
     nonblocking_retraction_backup: bool = False
     linker: Optional[UnifiedCacheLinkerWrapper] = None
+    # SGLANG_HICACHE_STORAGE_TOUCH_INTERVAL; set by init_hicache.
+    storage_touch_on_hit: Optional[StorageTouchOnHit] = None
     _storage_maintenance: Optional[StorageMaintenance] = None
 
     @property
     def storage_maintenance(self) -> StorageMaintenance:
-        """Background removal of stored pages; started on first use."""
+        """Background removal / touch of stored pages; started on first use."""
         if self._storage_maintenance is None:
             self._storage_maintenance = StorageMaintenance(
                 lambda: (
@@ -671,6 +676,15 @@ class UnifiedRadixCache(BasePrefixCache):
         self.tree_core.kv_events.record_all_cleared()
 
     def _init_storage_retention(self) -> None:
+        touch_interval = envs.SGLANG_HICACHE_STORAGE_TOUCH_INTERVAL.get()
+        if touch_interval > 0:
+            self.storage_touch_on_hit = StorageTouchOnHit(
+                self, touch_interval, self.storage_maintenance
+            )
+            logger.info(
+                "HiCache storage touch on hit: each node at most every %.1f s",
+                touch_interval,
+            )
         windows_per_path = envs.SGLANG_HICACHE_STORAGE_SWA_WINDOWS_PER_PATH.get()
         if windows_per_path > 0 and self.buffer_pipeline is not None:
             retention = build_swa_storage_window_retention(
@@ -686,6 +700,8 @@ class UnifiedRadixCache(BasePrefixCache):
                     self.cache_controller.storage_write_fence = (
                         self._fence_storage_write
                     )
+                if self.storage_touch_on_hit is not None:
+                    self.storage_touch_on_hit.removed = retention.removed
                 logger.info(
                     "HiCache SWA storage window retention: newest %d windows per path",
                     windows_per_path,
@@ -899,7 +915,18 @@ class UnifiedRadixCache(BasePrefixCache):
         result = self.session.try_match_prefix(params)
         if result is not None:
             return result
-        return self._match_tree(params)
+        result = self._match_tree(params)
+        if (
+            self.storage_touch_on_hit is not None
+            and self.enable_storage
+            and params.req is not None
+            and result.device_prefix_len > 0
+        ):
+            try:
+                self.storage_touch_on_hit.on_device_hit(result.last_device_node)
+            except Exception:  # a lost touch only costs retention
+                logger.exception("HiCache storage touch on hit failed")
+        return result
 
     def _match_tree(self, params: MatchPrefixParams) -> MatchResult:
         if self.disable:
@@ -4863,7 +4890,7 @@ class UnifiedRadixCache(BasePrefixCache):
         if not self._pause_storage_maintenance():
             self._storage_maintenance.resume()
             return False, (
-                "A HiCache storage removal is still running; retry the detach."
+                "A HiCache storage removal or touch is still running; retry the detach."
             )
         ok, message = self._storage_attachment.detach()
         if ok:

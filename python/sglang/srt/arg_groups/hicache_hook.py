@@ -156,21 +156,23 @@ def handle_hicache(server_args: Any):
 
 
 def validate_hicache_storage_retention(server_args: Any):
-    """SGLANG_HICACHE_STORAGE_SWA_WINDOWS_PER_PATH acts on the storage tier: it needs HiCache with a storage
-    backend."""
+    """SGLANG_HICACHE_STORAGE_TOUCH_INTERVAL and
+    SGLANG_HICACHE_STORAGE_SWA_WINDOWS_PER_PATH act on the storage tier: they
+    need HiCache with a storage backend."""
     cfg = resolving_view(server_args)
-    value = envs.SGLANG_HICACHE_STORAGE_SWA_WINDOWS_PER_PATH.get()
-    if value < 0:
-        raise ValueError(
-            f"SGLANG_HICACHE_STORAGE_SWA_WINDOWS_PER_PATH must be >= 0, got {value}."
-        )
-    if value > 0 and (
-        not cfg.enable_hierarchical_cache or cfg.hicache_storage_backend is None
-    ):
-        raise ValueError(
-            "SGLANG_HICACHE_STORAGE_SWA_WINDOWS_PER_PATH requires --enable-hierarchical-cache and "
-            "--hicache-storage-backend."
-        )
+    touch = envs.SGLANG_HICACHE_STORAGE_TOUCH_INTERVAL
+    windows = envs.SGLANG_HICACHE_STORAGE_SWA_WINDOWS_PER_PATH
+    for env in (touch, windows):
+        value = env.get()
+        if value < 0:
+            raise ValueError(f"{env.name} must be >= 0, got {value}.")
+        if value > 0 and (
+            not cfg.enable_hierarchical_cache or cfg.hicache_storage_backend is None
+        ):
+            raise ValueError(
+                f"{env.name} requires --enable-hierarchical-cache and "
+                "--hicache-storage-backend."
+            )
 
 
 def handle_hicache_ratio_default(server_args: Any):

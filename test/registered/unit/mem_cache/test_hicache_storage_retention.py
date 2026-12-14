@@ -1,6 +1,9 @@
-"""Unit tests for SGLANG_HICACHE_STORAGE_SWA_WINDOWS_PER_PATH
-(SwaStorageWindowRetention), its StorageMaintenance worker, the batch_remove_v2
-storage interface with its Mooncake implementation, and its startup validation.
+"""Unit tests for HiCache storage-tier retention:
+SGLANG_HICACHE_STORAGE_TOUCH_INTERVAL (StorageTouchOnHit) and
+SGLANG_HICACHE_STORAGE_SWA_WINDOWS_PER_PATH (SwaStorageWindowRetention), the
+StorageMaintenance worker they share, the batch_remove_v2 / batch_touch_v2
+storage interface with its Mooncake implementation, and the startup validation
+of both variables.
 """
 
 import logging
@@ -17,7 +20,9 @@ from sglang.srt.arg_groups.hicache_hook import (
 )
 from sglang.srt.environ import envs
 from sglang.srt.managers.cache_controller import HiCacheController
-from sglang.srt.mem_cache import storage_maintenance
+from sglang.srt.managers.req import Req
+from sglang.srt.mem_cache import storage_maintenance, unified_radix_cache
+from sglang.srt.mem_cache.base_prefix_cache import MatchPrefixParams
 from sglang.srt.mem_cache.buffer_mode.pipeline import BufferModePipeline
 from sglang.srt.mem_cache.buffer_mode.storage_existence_cache import (
     StorageExistenceCache,
@@ -28,13 +33,17 @@ from sglang.srt.mem_cache.hicache_storage import (
     HiCacheStorageFailureInjector,
     PoolName,
     PoolTransfer,
+    SidecarPoolSpec,
 )
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.storage.mooncake_store.mooncake_store import (
     MOONCAKE_OBJECT_HAS_LEASE,
     MooncakeStore,
 )
-from sglang.srt.mem_cache.storage_maintenance import StorageMaintenance
+from sglang.srt.mem_cache.storage_maintenance import (
+    StorageMaintenance,
+    StorageTouchOnHit,
+)
 from sglang.srt.mem_cache.unified_cache import swa_storage_retention
 from sglang.srt.mem_cache.unified_cache.swa_storage_retention import (
     RemovedWindowPages,
@@ -45,10 +54,11 @@ from sglang.srt.mem_cache.unified_cache.swa_storage_retention import (
 from sglang.srt.mem_cache.unified_cache.unified_tree_core_interface import (
     BufferBackupSnapshot,
 )
+from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.server_args import ServerArgs
 from sglang.test import hicache_write_back_fixtures as fixtures
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.hicache_write_back_fixtures import PAGE
+from sglang.test.hicache_write_back_fixtures import PAGE, insert_hybrid_seq
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=15, suite="base-a-test-cpu")
@@ -60,10 +70,11 @@ KV, SWA = PoolName.KV, PoolName.SWA
 
 
 class _Backend:
-    """A storage backend recording batch_remove_v2 calls."""
+    """A storage backend recording batch_remove_v2 / batch_touch_v2 calls."""
 
-    def __init__(self, *, remove=True, misses=0, held=(), error=None):
+    def __init__(self, *, remove=True, touch=True, misses=0, held=(), error=None):
         self._remove = remove
+        self._touch = touch
         self._misses = misses
         self.held = set(held)
         self._error = error
@@ -71,6 +82,9 @@ class _Backend:
 
     def supports_batch_remove(self):
         return self._remove
+
+    def supports_batch_touch(self):
+        return self._touch
 
     def _call(self, op, keys, pool_transfers, include_kv):
         if self._error is not None:
@@ -85,6 +99,11 @@ class _Backend:
         return BatchRemoveResult(
             self._call("remove", keys, pool_transfers, include_kv), held
         )
+
+    def batch_touch_v2(
+        self, keys, pool_transfers=None, extra_info=None, *, include_kv=True
+    ):
+        return self._call("touch", keys, pool_transfers, include_kv)
 
 
 def _sync_maintenance(backend):
@@ -106,6 +125,15 @@ class _TreeCore:
             chain.append(node_id)
             node_id = self.nodes[node_id][0]
         return chain[::-1]
+
+    def collect_path_info(self, end_node_ids):
+        return tuple(
+            tuple(SimpleNamespace(node_id=n) for n in self._chain(node_id))
+            for node_id in end_node_ids
+        )
+
+    def get_hash_values(self, node_id):
+        return list(self.nodes[node_id][1])
 
     def get_prefix_hash_values(self, node_id):
         parent = self.nodes[node_id][0]  # KeyError: node gone
@@ -164,42 +192,52 @@ def _wait_for(condition):
 
 
 class TestStorageInterface(CustomTestCase):
-    def test_a_backend_does_not_remove_by_default(self):
+    def test_a_backend_neither_removes_nor_touches_by_default(self):
         class Bare(HiCacheStorage):
             pass
 
         Bare.__abstractmethods__ = frozenset()
         backend = Bare()
         self.assertFalse(backend.supports_batch_remove())
+        self.assertFalse(backend.supports_batch_touch())
         with self.assertRaises(NotImplementedError):
             backend.batch_remove_v2(["p"])
+        with self.assertRaises(NotImplementedError):
+            backend.batch_touch_v2(["p"])
 
     def test_failure_injector_forwards_and_fails_every_key(self):
         backend = _Backend(misses=1)
         wrapped = HiCacheStorageFailureInjector(backend, 0.0, 0.0)
         transfers = [PoolTransfer(name=SWA)]
         self.assertTrue(wrapped.supports_batch_remove())
+        self.assertTrue(wrapped.supports_batch_touch())
         self.assertEqual(
             wrapped.batch_remove_v2(["a"], transfers, include_kv=False),
             BatchRemoveResult(1),
         )
-        self.assertEqual(wrapped.batch_remove_v2(["b"]), BatchRemoveResult(1))
+        self.assertEqual(wrapped.batch_touch_v2(["b"]), 1)
         self.assertEqual(
             backend.calls,
-            [("remove", ["a"], transfers, False), ("remove", ["b"], None, True)],
+            [("remove", ["a"], transfers, False), ("touch", ["b"], None, True)],
         )
         failing = HiCacheStorageFailureInjector(_Backend(), 0.0, 1.0)
         self.assertEqual(failing.batch_remove_v2(["a", "b"]), BatchRemoveResult(2))
+        self.assertEqual(failing.batch_touch_v2(["a", "b", "c"]), 3)
         self.assertEqual(failing._backend.calls, [])
 
 
 class _MooncakeBinding:
-    def __init__(self, *, has_remove=True, stuck=(), leased=()):
+    def __init__(self, *, has_remove=True, missing=(), stuck=(), leased=()):
+        self.missing = set(missing)
         self.stuck = set(stuck)
         self.leased = set(leased)
         self.calls = []
         if has_remove:
             self.batch_remove = self._batch_remove
+
+    def batch_is_exist(self, keys):
+        self.calls.append(("batch_is_exist", list(keys)))
+        return [0 if k in self.missing else 1 for k in keys]
 
     def _batch_remove(self, keys, force):
         self.calls.append(("batch_remove", list(keys), force))
@@ -233,6 +271,22 @@ def _mooncake(binding, *, mla=False, kv_buffer=True, prefix=None):
 
 
 class TestMooncakeRemoveTouch(CustomTestCase):
+    def test_touch_checks_existence_of_every_named_object(self):
+        binding = _MooncakeBinding(missing={"p1_swa"})
+        store = _mooncake(binding)
+        self.assertTrue(store.supports_batch_touch())
+        misses = store.batch_touch_v2(["p0", "p1"], [PoolTransfer(name=SWA)])
+        self.assertEqual(misses, 1)
+        self.assertEqual(
+            binding.calls,
+            [
+                (
+                    "batch_is_exist",
+                    ["p0_3_k", "p0_3_v", "p1_3_k", "p1_3_v", "p0_swa", "p1_swa"],
+                )
+            ],
+        )
+
     def test_remove_is_not_forced_and_counts_objects_left(self):
         binding = _MooncakeBinding(stuck={"p0_swa"})
         store = _mooncake(binding)
@@ -271,10 +325,9 @@ class TestMooncakeRemoveTouch(CustomTestCase):
                 binding = _MooncakeBinding()
                 store = _mooncake(binding, **kwargs)
                 self.assertEqual(
-                    store.batch_remove_v2(["p0"], transfers, include_kv=include_kv),
-                    BatchRemoveResult(),
+                    store.batch_touch_v2(["p0"], transfers, include_kv=include_kv), 0
                 )
-                expected_calls = [("batch_remove", expected, False)] if expected else []
+                expected_calls = [("batch_is_exist", expected)] if expected else []
                 self.assertEqual(binding.calls, expected_calls)
 
     def test_an_old_client_cannot_remove(self):
@@ -291,22 +344,26 @@ class TestStorageMaintenance(CustomTestCase):
         backend = _Backend(misses=1)
         maintenance = _sync_maintenance(backend)
         maintenance.remove(SWA, ["a", "b"])
-        maintenance.remove(KV, ["c"])
+        maintenance.touch(KV, ["c"])
         self.assertEqual(
             backend.calls,
             [
                 ("remove", ["a", "b"], [PoolTransfer(name=SWA)], False),
-                ("remove", ["c"], None, True),
+                ("touch", ["c"], None, True),
             ],
         )
         stats = maintenance.stats
         self.assertEqual(
             (stats["remove_ops"], stats["remove_pages"], stats["remove_misses"]),
-            (2, 3, 2),
+            (1, 2, 1),
+        )
+        self.assertEqual(
+            (stats["touch_ops"], stats["touch_pages"], stats["touch_misses"]),
+            (1, 1, 1),
         )
         self.assertEqual(
             maintenance.pool_stats,
-            {("remove", "swa"): [1, 2, 1], ("remove", "kv"): [1, 1, 1]},
+            {("remove", "swa"): [1, 2, 1], ("touch", "kv"): [1, 1, 1]},
         )
 
     def test_a_pool_given_by_its_plain_name_is_counted_and_logged(self):
@@ -323,16 +380,17 @@ class TestStorageMaintenance(CustomTestCase):
         self.assertEqual(backend.calls, [])
         maintenance = StorageMaintenance(lambda: None, synchronous=True)
         with self.assertNoLogs(storage_maintenance.logger, level=logging.WARNING):
-            maintenance.remove(KV, ["a"])
-        self.assertFalse(maintenance.supports_remove())
+            maintenance.touch(KV, ["a"])
+        self.assertFalse(maintenance.supports("touch"))
 
     def test_an_unsupporting_backend_warns_once(self):
-        backend = _Backend(remove=False)
+        backend = _Backend(remove=False, touch=False)
         maintenance = _sync_maintenance(backend)
         with self.assertLogs(storage_maintenance.logger, level=logging.WARNING) as logs:
             for _ in range(3):
                 maintenance.remove(SWA, ["a"])
-        self.assertEqual(len(logs.output), 1)
+                maintenance.touch(KV, ["a"])
+        self.assertEqual(len(logs.output), 2)
         self.assertEqual(backend.calls, [])
 
     def test_a_backend_error_is_counted_not_raised(self):
@@ -345,12 +403,12 @@ class TestStorageMaintenance(CustomTestCase):
     def test_background_thread_runs_queued_operations(self):
         backend = _Backend()
         maintenance = StorageMaintenance(lambda: backend)
-        maintenance.remove(KV, ["a"])
+        maintenance.touch(KV, ["a"])
         maintenance.remove(SWA, ["b"])
         deadline = time.monotonic() + 10
         while len(backend.calls) < 2 and time.monotonic() < deadline:
             time.sleep(0.01)
-        self.assertEqual([c[1] for c in backend.calls], [["a"], ["b"]])
+        self.assertEqual([c[0] for c in backend.calls], ["touch", "remove"])
         self.assertEqual(maintenance._thread.name, "hicache-storage-maintenance")
         self.assertTrue(maintenance._thread.daemon)
 
@@ -388,8 +446,8 @@ class TestStorageMaintenance(CustomTestCase):
 
         maintenance = Small(lambda: _Backend())
         with patch.object(maintenance, "_ensure_thread"):  # nothing drains
-            maintenance.remove(KV, ["a"])
-            maintenance.remove(KV, ["b"])
+            maintenance.touch(KV, ["a"])
+            maintenance.touch(KV, ["b"])
         self.assertEqual(maintenance.stats["dropped"], 1)
 
     def _held_maintenance(self, backend):
@@ -613,6 +671,221 @@ class TestStorageMaintenance(CustomTestCase):
             self.assertEqual(maintenance._retries, [])
             maintenance.run_due_retries()
         self.assertEqual(len(backend.calls), 1)
+
+    def test_a_touch_queued_before_a_removal_holds_it_until_the_retry(self):
+        class Quick(StorageMaintenance):
+            RETRY_DELAYS_S = (1.5,)
+
+        backend = _LeaseBackend(time.monotonic)
+        backend.LEASE_S = 1.0
+        backend.stored = {(SWA, "a")}
+        maintenance = Quick(lambda: backend)
+        with maintenance._apply_lock:  # both wait in the queue, in order
+            maintenance.touch(SWA, ["a"])
+            maintenance.remove(SWA, ["a"])
+        self.assertTrue(_wait_for(lambda: not backend.stored))
+        stats = maintenance.stats
+        self.assertEqual(
+            (
+                stats["touch_ops"],
+                stats["remove_held"],
+                stats["remove_misses"],
+                stats["remove_abandoned"],
+            ),
+            (1, 1, 0, 0),
+        )
+
+
+# ---------------------------------------------------------------- touch on hit
+
+
+class _LeaseBackend(_Backend):
+    """Like Mooncake: a touch leases the stored pages it finds for LEASE_S, and
+    a removal leaves a leased page in place and reports it held."""
+
+    LEASE_S = 10.0
+
+    def __init__(self, clock):
+        super().__init__()
+        self._clock = clock
+        self.stored = set()
+        self._lease_until = {}
+
+    def batch_touch_v2(
+        self, keys, pool_transfers=None, extra_info=None, *, include_kv=True
+    ):
+        pool = pool_transfers[0].name if pool_transfers else KV
+        found = [k for k in keys if (pool, k) in self.stored]
+        for k in found:
+            self._lease_until[(pool, k)] = self._clock() + self.LEASE_S
+        return len(keys) - len(found)
+
+    def batch_remove_v2(
+        self, keys, pool_transfers=None, extra_info=None, *, include_kv=True
+    ):
+        pool = pool_transfers[0].name if pool_transfers else KV
+        result = BatchRemoveResult()
+        for k in keys:
+            if (pool, k) not in self.stored:
+                result.misses += 1
+            elif self._lease_until.get((pool, k), 0.0) > self._clock():
+                result.held.append(k)
+            else:
+                self.stored.discard((pool, k))
+        return result
+
+
+def _touch_cache(tree, *, window_pages_=3, specs=()):
+    return SimpleNamespace(
+        tree_core=tree,
+        window_slots=lambda: ("swa_slot",),
+        components={
+            "swa_slot": SimpleNamespace(pool_name=SWA, full_window_pages=window_pages_)
+        },
+        sidecar_pool_specs=list(specs),
+    )
+
+
+class TestStorageTouchOnHit(CustomTestCase):
+    def setUp(self):
+        self.clock = _Clock()
+        patcher = patch.object(storage_maintenance.time, "monotonic", self.clock)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.tree = _TreeCore()
+        for node_id, parent in ((1, 0), (2, 1), (3, 2)):
+            self.tree.add(node_id, parent, _pages(f"n{node_id}"))
+        self.backend = _Backend()
+        self.specs = [
+            SidecarPoolSpec(PoolName.DRAFT, KV),
+            SidecarPoolSpec(PoolName.DRAFT_SWA, SWA),
+        ]
+        self.touch = StorageTouchOnHit(
+            _touch_cache(self.tree, specs=self.specs),
+            10.0,
+            _sync_maintenance(self.backend),
+        )
+
+    def _touched(self):
+        calls = [(c[2][0].name if c[2] else KV, c[1]) for c in self.backend.calls]
+        self.backend.calls.clear()
+        return calls
+
+    def test_first_hit_touches_the_path_and_its_window(self):
+        self.touch.on_device_hit(3)
+        path = _pages("n3") + _pages("n2") + _pages("n1")  # deepest first
+        window = ["n2.1", "n3.0", "n3.1"]  # the path's last 3 pages
+        self.assertEqual(
+            self._touched(),
+            [
+                (KV, path),
+                (PoolName.DRAFT, path),
+                (SWA, window),
+                (PoolName.DRAFT_SWA, window),
+            ],
+        )
+        self.assertEqual((self.touch.touches, self.touch.pages), (1, 6))
+
+    def test_removed_window_pages_are_not_touched(self):
+        self.touch.removed = RemovedWindowPages()
+        self.touch.removed.add(SWA, ["n2.1"])
+        self.touch.on_device_hit(3)
+        path = _pages("n3") + _pages("n2") + _pages("n1")
+        window = ["n3.0", "n3.1"]
+        self.assertEqual(
+            self._touched(),
+            [
+                (KV, path),
+                (PoolName.DRAFT, path),
+                (SWA, window),
+                (PoolName.DRAFT_SWA, window),
+            ],
+        )
+
+    def test_a_removal_after_a_touch_waits_out_the_lease(self):
+        # The touch at a turn's start leases the window that the turn's own
+        # write ack then removes: the removal is held, the touch at the next
+        # hit skips the removed page, and the retry removes it.
+        backend = _LeaseBackend(self.clock)
+        backend.stored = {(SWA, page) for page in ("n2.1", "n3.0", "n3.1")}
+        maintenance = StorageMaintenance(
+            lambda: backend, synchronous=True, clock=self.clock
+        )
+        touch = StorageTouchOnHit(_touch_cache(self.tree), 10.0, maintenance)
+        touch.removed = RemovedWindowPages()
+        touch.on_device_hit(3)
+        self.clock.now += 2
+        touch.removed.add(SWA, ["n2.1"])
+        maintenance.remove(SWA, ["n2.1"])
+        self.assertIn((SWA, "n2.1"), backend.stored)
+        self.clock.now += 9  # the node is stale again; the first lease ran out
+        touch.on_device_hit(3)
+        self.clock.now += 1  # the retry is due
+        maintenance.run_due_retries()
+        self.assertEqual(backend.stored, {(SWA, "n3.0"), (SWA, "n3.1")})
+        stats = maintenance.stats
+        self.assertEqual(
+            (stats["remove_held"], stats["remove_abandoned"], stats["remove_misses"]),
+            (1, 0, 0),
+        )
+
+    def test_each_node_is_touched_at_most_once_per_interval(self):
+        self.touch.on_device_hit(3)
+        self._touched()
+        self.clock.now += 5
+        self.touch.on_device_hit(3)
+        self.touch.on_device_hit(2)
+        self.assertEqual(self._touched(), [])
+        # A new deepest node: only its pages, plus the window ending there.
+        self.tree.add(4, 3, _pages("n4"))
+        self.touch.on_device_hit(4)
+        self.assertEqual(
+            self._touched(),
+            [
+                (KV, _pages("n4")),
+                (PoolName.DRAFT, _pages("n4")),
+                (SWA, ["n3.1", "n4.0", "n4.1"]),
+                (PoolName.DRAFT_SWA, ["n3.1", "n4.0", "n4.1"]),
+            ],
+        )
+
+    def test_a_stale_ancestor_under_a_fresh_end_skips_the_window(self):
+        self.touch.on_device_hit(1)
+        self.clock.now += 5
+        self.touch.on_device_hit(2)
+        self._touched()
+        self.clock.now += 6  # node 1 is 11 s old, node 2 is 6 s old
+        self.touch.on_device_hit(2)
+        self.assertEqual(
+            self._touched(), [(KV, _pages("n1")), (PoolName.DRAFT, _pages("n1"))]
+        )
+
+    def test_a_backend_without_touch_does_nothing(self):
+        touch = StorageTouchOnHit(
+            _touch_cache(self.tree), 10.0, _sync_maintenance(_Backend(touch=False))
+        )
+        with self.assertLogs(storage_maintenance.logger, level=logging.WARNING):
+            touch.on_device_hit(3)
+        self.assertEqual(touch.touches, 0)
+        self.assertEqual(len(touch._touched_at), 0)
+
+    def test_tracked_nodes_are_bounded(self):
+        self.touch.MAX_TRACKED_NODES = 2
+        self.touch.on_device_hit(3)
+        self.assertEqual(list(self.touch._touched_at), [2, 1])
+
+    def test_only_nodes_touched_within_the_interval_stay_tracked(self):
+        self.touch.on_device_hit(1)
+        self.clock.now += 5
+        self.tree.add(9, 0, _pages("n9"))
+        self.touch.on_device_hit(9)
+        self.assertEqual(list(self.touch._touched_at), [1, 9])
+        self.clock.now += 5  # node 1's stamp has expired
+        self.touch.on_device_hit(9)
+        self.assertEqual(list(self.touch._touched_at), [9])
+        self._touched()
+        self.touch.on_device_hit(1)  # forgotten = stale: touched again
+        self.assertEqual(self._touched()[0], (KV, _pages("n1")))
 
 
 # ---------------------------------------------------------------- SWA window retention
@@ -946,12 +1219,15 @@ def _hybrid_cache(backend):
 
 
 class TestCacheWiring(CustomTestCase):
-    def _init(self, cache, windows=0, pipeline=True):
+    def _init(self, cache, touch=0.0, windows=0, pipeline=True):
         if pipeline:
             cache.buffer_pipeline = SimpleNamespace(
                 removed_window_pages=RemovedWindowPages(), swa_window_retention=None
             )
-        with envs.SGLANG_HICACHE_STORAGE_SWA_WINDOWS_PER_PATH.override(windows):
+        with (
+            envs.SGLANG_HICACHE_STORAGE_TOUCH_INTERVAL.override(touch),
+            envs.SGLANG_HICACHE_STORAGE_SWA_WINDOWS_PER_PATH.override(windows),
+        ):
             cache._init_storage_retention()
 
     def _check_write_fence(self, cache):
@@ -977,18 +1253,27 @@ class TestCacheWiring(CustomTestCase):
         self.assertEqual(pool_pages, [(KV, ["k"]), (SWA, ["s"])])
         self.assertIs(stopping.__self__, controller.storage_stop_event)
 
-    def test_variable_installs_the_policy(self):
+    def test_variables_install_the_policies(self):
         cache = _hybrid_cache("python")
-        self._init(cache, windows=2)
+        self._init(cache, touch=30.0, windows=2)
+        self.assertEqual(cache.storage_touch_on_hit.interval_s, 30.0)
         retention = cache.buffer_pipeline.swa_window_retention
         self.assertEqual(retention.windows_per_path, 2)
         self.assertIs(retention.removed, cache.buffer_pipeline.removed_window_pages)
+        # A touch skips the window pages the retention removed.
+        self.assertIs(cache.storage_touch_on_hit.removed, retention.removed)
         self._check_write_fence(cache)
 
-    def test_default_installs_nothing(self):
+    def test_a_touch_alone_skips_nothing(self):
+        cache = _hybrid_cache("python")
+        self._init(cache, touch=30.0)
+        self.assertIsNone(cache.storage_touch_on_hit.removed)
+
+    def test_defaults_install_nothing(self):
         cache = _hybrid_cache("python")
         self._init(cache)
         self.assertIsNone(getattr(cache.cache_controller, "storage_write_fence", None))
+        self.assertIsNone(cache.storage_touch_on_hit)
         self.assertIsNone(cache.buffer_pipeline.swa_window_retention)
         self.assertIsNone(cache._storage_maintenance)
 
@@ -1083,9 +1368,58 @@ class TestCacheWiring(CustomTestCase):
         cache.cache_controller.storage_backend = None
         maintenance = cache.storage_maintenance
         self.assertIs(cache.storage_maintenance, maintenance)
-        self.assertFalse(maintenance.supports_remove())
+        self.assertFalse(maintenance.supports("touch"))
         cache.cache_controller.storage_backend = _Backend()
-        self.assertTrue(maintenance.supports_remove())
+        self.assertTrue(maintenance.supports("touch"))
+
+    def test_a_device_hit_with_a_request_is_touched(self):
+        for backend in ("python", "rust"):
+            with self.subTest(backend=backend):
+                cache = _hybrid_cache(backend)
+                seq = list(range(1, 4 * PAGE + 1))
+                insert_hybrid_seq(cache, cache.token_to_kv_pool_allocator, seq)
+                cache.enable_storage = True
+                cache.storage_touch_on_hit = MagicMock()
+                key = RadixKey(array("q", seq))
+                req = Req("r", "", array("q", seq), SamplingParams())
+                result = cache.match_prefix(MatchPrefixParams(key=key, req=req))
+                cache.storage_touch_on_hit.on_device_hit.assert_called_once_with(
+                    result.last_device_node
+                )
+                # Scheduler-internal lookups carry no request.
+                cache.match_prefix(MatchPrefixParams(key=key))
+                self.assertEqual(cache.storage_touch_on_hit.on_device_hit.call_count, 1)
+                # A failing touch never breaks matching.
+                cache.storage_touch_on_hit.on_device_hit.side_effect = RuntimeError()
+                with self.assertLogs(unified_radix_cache.logger, logging.WARNING):
+                    cache.match_prefix(MatchPrefixParams(key=key, req=req))
+
+    def test_touch_walks_a_python_tree_core_path(self):
+        cache = _hybrid_cache("python")
+        tree = cache.tree_core
+        seq = list(range(1, 2 * PAGE + 1))
+        insert_hybrid_seq(cache, cache.token_to_kv_pool_allocator, seq)
+        longer = seq + list(range(100, 100 + 2 * PAGE))
+        insert_hybrid_seq(cache, cache.token_to_kv_pool_allocator, longer)
+        req = Req("r", "", array("q", longer), SamplingParams())
+        params = MatchPrefixParams(key=RadixKey(array("q", longer)), req=req)
+        end = cache.match_prefix(params).last_device_node
+        (path,) = tree.collect_path_info([end])
+        self.assertEqual(len(path), 2)
+        # The fixtures build no page hashes (storage is off); give each node its own.
+        for info in path:
+            tree.node_by_id(info.node_id).hash_value = _pages(f"h{info.node_id}")
+        backend = _Backend()
+        touch = StorageTouchOnHit(cache, 10.0, _sync_maintenance(backend))
+        touch.on_device_hit(end)
+        deep, shallow = (_pages(f"h{info.node_id}") for info in reversed(path))
+        window = (shallow + deep)[
+            -cache.components[cache.window_slots()[0]].full_window_pages :
+        ]
+        self.assertEqual(
+            [(c[2][0].name if c[2] else KV, c[1]) for c in backend.calls],
+            [(KV, deep + shallow), (SWA, window)],
+        )
 
 
 # ---------------------------------------------------------------- server arguments
@@ -1103,15 +1437,23 @@ class TestStartupValidation(CustomTestCase):
 
         self.addCleanup(restore)
 
-    def _handle(self, windows=0, **overrides):
+    def _handle(self, touch=0.0, windows=0, **overrides):
         args = ServerArgs(model_path="dummy", **overrides)
         handle_hicache_ratio_default(args)
-        with envs.SGLANG_HICACHE_STORAGE_SWA_WINDOWS_PER_PATH.override(windows):
+        with (
+            envs.SGLANG_HICACHE_STORAGE_TOUCH_INTERVAL.override(touch),
+            envs.SGLANG_HICACHE_STORAGE_SWA_WINDOWS_PER_PATH.override(windows),
+        ):
             handle_hicache(args)
 
-    def test_default_is_off(self):
+    def test_defaults_are_off(self):
+        self.assertEqual(envs.SGLANG_HICACHE_STORAGE_TOUCH_INTERVAL.default, 0.0)
         self.assertEqual(envs.SGLANG_HICACHE_STORAGE_SWA_WINDOWS_PER_PATH.default, 0)
-        with envs.SGLANG_HICACHE_STORAGE_SWA_WINDOWS_PER_PATH.override("2"):
+        with (
+            envs.SGLANG_HICACHE_STORAGE_TOUCH_INTERVAL.override("30"),
+            envs.SGLANG_HICACHE_STORAGE_SWA_WINDOWS_PER_PATH.override("2"),
+        ):
+            self.assertEqual(envs.SGLANG_HICACHE_STORAGE_TOUCH_INTERVAL.get(), 30.0)
             self.assertEqual(envs.SGLANG_HICACHE_STORAGE_SWA_WINDOWS_PER_PATH.get(), 2)
 
     def test_validation(self):
@@ -1121,8 +1463,9 @@ class TestStartupValidation(CustomTestCase):
             hicache_host_memory_mode="buffer_only",
         )
         rejected = [
+            (dict(touch=-1.0), "must be >= 0"),
             (dict(windows=-1), "must be >= 0"),
-            (dict(windows=2), "--enable-hierarchical-cache"),
+            (dict(touch=30.0), "--enable-hierarchical-cache"),
             (
                 dict(windows=2, enable_hierarchical_cache=True),
                 "--hicache-storage-backend",
@@ -1138,8 +1481,8 @@ class TestStartupValidation(CustomTestCase):
                     self._handle(**overrides)
         for overrides in (
             {},
-            dict(storage, windows=2),
-            dict(storage, hicache_host_memory_mode="cache"),
+            dict(storage, touch=30.0, windows=2),
+            dict(storage, hicache_host_memory_mode="cache", touch=30.0),
         ):
             with self.subTest(overrides=overrides):
                 self._handle(**overrides)

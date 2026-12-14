@@ -2240,6 +2240,25 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         result.held = list(held)
         return result
 
+    def supports_batch_touch(self) -> bool:
+        return True
+
+    def batch_touch_v2(
+        self,
+        keys: List[str],
+        pool_transfers: Optional[List[PoolTransfer]] = None,
+        extra_info: Optional[HiCacheStorageExtraInfo] = None,
+        *,
+        include_kv: bool = True,
+    ) -> int:
+        # An existence check grants a read lease to every object it finds, which
+        # restarts the object's eviction deadline; no bytes move.
+        object_keys = self._page_object_keys(keys, pool_transfers, include_kv)
+        if not object_keys:
+            return 0
+        results = self._with_request_context(extra_info, self._batch_exist, object_keys)
+        return sum(1 for code in results if code != 1)
+
     def _batch_exist_pool_pages(
         self, keys: List[str], prepared: list, kv_pages: int, probe: bool
     ) -> List[int]:
