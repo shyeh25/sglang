@@ -1002,6 +1002,9 @@ class Envs:
     # later branches off at an older turn misses it in storage and recomputes
     # from there. Needs a storage backend that can remove pages.
     SGLANG_HICACHE_STORAGE_SWA_WINDOWS_PER_PATH = EnvInt(0)
+    # Threads per rank reading one prefetch's storage batches in parallel; 1 reads
+    # them in order. A value > 1 needs a thread-safe backend batch get.
+    SGLANG_HICACHE_STORAGE_PREFETCH_IO_THREADS = EnvInt(1)
     SGLANG_HICACHE_NIXL_BACKEND_STORAGE_DIR = EnvStr(None)
     # NIXL plugin to use when --hicache-storage-backend-extra-config marks none
     # active; "auto" lets NIXL pick by priority and availability.
