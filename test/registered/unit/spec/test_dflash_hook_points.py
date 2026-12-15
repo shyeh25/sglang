@@ -2,6 +2,7 @@
 
 import sys
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -39,10 +40,16 @@ def _cpu_default_device():
         yield
 
 
+class _WorkerState(SimpleNamespace):
+    """The DFlashWorkerV2 state its named steps read (building a worker loads a draft
+    model); the tests run the worker's own methods on it."""
+
+    _round_view = w2.DFlashWorkerV2._round_view
+    store_draft_kv_all_layers = w2.DFlashWorkerV2.store_draft_kv_all_layers
+
+
 def _bare_worker(**fields):
-    worker = object.__new__(w2.DFlashWorkerV2)
-    worker.__dict__.update(fields)
-    return worker
+    return _WorkerState(**fields)
 
 
 # --- the worker's named steps
@@ -456,19 +463,33 @@ def _fa():
     return flashattention_backend
 
 
+_FlashAttentionBackend = flashattention_backend.FlashAttentionBackend
+
+
+class _FAState(SimpleNamespace):
+    """The FlashAttentionBackend state its extend path reads (building a backend needs a
+    model runner and a CUDA device); the tests run the backend's own methods on it."""
+
+    kv_layers = _FlashAttentionBackend.kv_layers
+    _ver_for = _FlashAttentionBackend._ver_for
+    _uses_image_mask = _FlashAttentionBackend._uses_image_mask
+    extend_attention_view = _FlashAttentionBackend.extend_attention_view
+    fused_store_and_attend = _FlashAttentionBackend.fused_store_and_attend
+    forward_extend = _FlashAttentionBackend.forward_extend
+
+
 def _fa_backend(**fields):
-    FlashAttentionBackend = _fa().FlashAttentionBackend
-    backend = object.__new__(FlashAttentionBackend)
-    backend.__dict__.update(
-        dict(
-            local_attn_builder=None,
-            use_sliding_window_kv_pool=False,
-            fa_impl_ver=3,
-            use_mla=False,
-        )
+    return _FAState(
+        **{
+            **dict(
+                local_attn_builder=None,
+                use_sliding_window_kv_pool=False,
+                fa_impl_ver=3,
+                use_mla=False,
+            ),
+            **fields,
+        }
     )
-    backend.__dict__.update(fields)
-    return backend
 
 
 def _metadata(**fields):
@@ -548,23 +569,25 @@ def _plain_layer():
 
 
 def _fused_backend(cls, **fields):
-    backend = object.__new__(cls)
-    backend.__dict__.update(
-        fa_impl_ver=3,
-        use_mla=False,
-        fa_skip_kv_cache=False,
-        topk=1,
-        num_splits=0,
-        forward_metadata=_metadata(),
+    return cls(
+        **{
+            **dict(
+                fa_impl_ver=3,
+                use_mla=False,
+                fa_skip_kv_cache=False,
+                topk=1,
+                num_splits=0,
+                forward_metadata=_metadata(),
+            ),
+            **fields,
+        }
     )
-    backend.__dict__.update(fields)
-    return backend
 
 
 def test_forward_extend_returns_the_fused_step_when_it_runs():
     sentinel = torch.ones(1)
 
-    class Fused(_fa().FlashAttentionBackend):
+    class Fused(_FAState):
         def fused_store_and_attend(self, *, q, k, v, layer, forward_batch):
             return sentinel
 
@@ -602,7 +625,7 @@ def test_forward_extend_does_not_offer_the_fused_step(monkeypatch, case):
     fa = _fa()
     offered = []
 
-    class Fused(fa.FlashAttentionBackend):
+    class Fused(_FAState):
         def fused_store_and_attend(self, **kwargs):
             offered.append(kwargs)
             return torch.ones(1)
@@ -713,19 +736,22 @@ class _Mlp(_Sub):
 
 
 def _decoder_layer(fused=False):
-    layer = object.__new__(dm.DFlashDecoderLayer)
-    nn.Module.__init__(layer)
     calls = {"norm": [], "attn": [], "mlp": []}
-    layer.__dict__.update(
-        input_layernorm=_Norm(calls["norm"]),
-        post_attention_layernorm=_Norm(calls["norm"]),
-        post_self_attn_layernorm=None,
-        post_feedforward_layernorm=None,
-        attention_conv=_Conv(),
-        mlp_conv=_Conv(fused),
-        self_attn=_Attn(3.0, calls["attn"], "o_proj"),
-        mlp=_Mlp(5.0, calls["mlp"], "down_proj"),
-    )
+    with (
+        patch.object(dm, "RMSNorm", lambda hidden_size, eps: _Norm(calls["norm"])),
+        patch.object(
+            dm, "DFlashMLP", lambda **kwargs: _Mlp(5.0, calls["mlp"], "down_proj")
+        ),
+    ):
+        layer = dm.DFlashDecoderLayer(
+            config=SimpleNamespace(hidden_size=3),
+            layer_id=0,
+            attention_cls=lambda **kwargs: _Attn(3.0, calls["attn"], "o_proj"),
+            attention_conv=_Conv(),
+            mlp_conv=_Conv(fused),
+        )
+    assert layer.post_self_attn_layernorm is None
+    assert layer.post_feedforward_layernorm is None
     return layer, calls
 
 
@@ -884,15 +910,20 @@ def test_decoder_layer_stock_answers():
 
 
 def test_mlp_gate_up_act_is_the_first_half_of_the_mlp():
-    mlp = object.__new__(dm.DFlashMLP)
-    nn.Module.__init__(mlp)
     seen = []
-    mlp.__dict__.update(
-        gate_up_on_hipblaslt=False,
-        gate_up_proj=lambda x: (x * 2, None),
-        act_fn=lambda x: x + 1,
-        down_proj=lambda x, **kw: (seen.append(kw) or x * 3, None),
-    )
+    with (
+        patch.object(
+            dm, "MergedColumnParallelLinear", lambda *a, **k: lambda x: (x * 2, None)
+        ),
+        patch.object(
+            dm,
+            "RowParallelLinear",
+            lambda *a, **k: lambda x, **kw: (seen.append(kw) or x * 3, None),
+        ),
+        patch.object(dm, "SiluAndMul", lambda: lambda x: x + 1),
+    ):
+        mlp = dm.DFlashMLP(SimpleNamespace(hidden_size=4, intermediate_size=4))
+    assert mlp.gate_up_on_hipblaslt is False
     x = torch.randn(2, 4)
     torch.testing.assert_close(dm.DFlashMLP.gate_up_act(mlp, x), x * 2 + 1)
     torch.testing.assert_close(dm.DFlashMLP.forward(mlp, x), (x * 2 + 1) * 3)
@@ -915,22 +946,25 @@ def test_candidate_shard_topk_is_the_radix_top_k(monkeypatch):
 
 
 def test_projection_is_local_only_for_the_stock_unsplit_projection():
-    model = SimpleNamespace(fc_tp_columns=None, shards_context_fc=False)
     local = dm.DFlashDraftModel.projection_is_local
 
-    class Own(dm.DFlashDraftModel):
+    class Inherits(dm.DFlashDraftModel):
         pass
 
-    class Overridden(dm.DFlashDraftModel):
+    # Draft model state whose class keeps (Own) or overrides (Overridden) the stock
+    # projection; building a DFlashDraftModel needs a checkpoint config and TP groups.
+    class Own(SimpleNamespace):
+        project_target_hidden = Inherits.project_target_hidden
+
+    class Overridden(SimpleNamespace):
         def project_target_hidden(self, h):
             return h
 
+    assert Own.project_target_hidden is dm.DFlashDraftModel.project_target_hidden
     for cls, want in ((Own, True), (Overridden, False)):
-        model_of = object.__new__(cls)
-        model_of.__dict__.update(model.__dict__)
+        model_of = cls(fc_tp_columns=None, shards_context_fc=False)
         assert local(model_of) is want
-    split = object.__new__(Own)
-    split.__dict__.update(fc_tp_columns=(0, 2), shards_context_fc=False)
+    split = Own(fc_tp_columns=(0, 2), shards_context_fc=False)
     assert local(split) is False
 
 

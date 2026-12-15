@@ -1,5 +1,6 @@
 import sys
 from types import SimpleNamespace
+from unittest.mock import create_autospec
 
 import pytest
 
@@ -121,7 +122,7 @@ def test_prefill_pacing_refuses_a_skipped_prefill_graph():
         )
         require_prefill_graph_for_pacing(
             model_runner=_target_runner(),
-            prefill_runner=PrefillCudaGraphRunner.__new__(PrefillCudaGraphRunner),
+            prefill_runner=create_autospec(PrefillCudaGraphRunner, instance=True),
         )
     with get_context().override_server_args(prefill_pace_min_forward_tokens=None):
         require_prefill_graph_for_pacing(

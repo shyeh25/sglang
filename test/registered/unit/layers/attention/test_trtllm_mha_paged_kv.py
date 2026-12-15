@@ -724,31 +724,31 @@ class TestTRTLLMHAVerifyView(CustomTestCase):
                 with self.subTest(kv_dtype=kv_dtype, window=window):
                     pool = torch.zeros(bs * pages * page_size, kv_heads * head_dim)
                     kv_raw = (pool.to(kv_dtype), pool.to(kv_dtype))
-                    backend = TRTLLMHAAttnBackend.__new__(TRTLLMHAAttnBackend)
-                    backend.__dict__.update(
-                        uses_trtllm_gen_native_fp4=False,
-                        prefill_uses_native_fp4=False,
-                        decode_uses_native_fp4=False,
-                        is_nvfp4_kvcache=False,
-                        is_xqa_impl=False,
-                        use_fmha_v2=False,
-                        data_type=kv_dtype,
-                        q_data_type=torch.bfloat16,
-                        page_size=page_size,
-                        _xqa_spec_dec_mask=torch.ones(1),
-                        token_to_kv_pool=SimpleNamespace(
-                            layer_router=SimpleNamespace(
-                                read=lambda layer_id: SimpleNamespace(kv=lambda: kv_raw)
-                            )
+                    runner = _fake_runner(
+                        req_to_token_row_width=pages * page_size,
+                        kv_cache_dtype=kv_dtype,
+                    )
+                    runner.page_size = page_size
+                    backend, _ = _construct_backend(runner)
+                    self.assertFalse(backend.is_xqa_impl)
+                    self.assertFalse(backend.uses_trtllm_gen_native_fp4)
+                    self.assertEqual(backend.data_type, kv_dtype)
+                    self.assertEqual(backend.q_data_type, torch.bfloat16)
+                    self.assertEqual(backend.page_size, page_size)
+                    # Built only on XQA; a stand-in shows which windows pass it.
+                    backend._xqa_spec_dec_mask = torch.ones(1)
+                    backend.token_to_kv_pool = SimpleNamespace(
+                        layer_router=SimpleNamespace(
+                            read=lambda layer_id: SimpleNamespace(kv=lambda: kv_raw)
+                        )
+                    )
+                    backend.forward_metadata = TRTLLMMHAMetadata(
+                        cache_seqlens_int32=torch.tensor([5, 9], dtype=torch.int32),
+                        max_seq_len_q=window,
+                        page_table=torch.arange(bs * pages, dtype=torch.int32).view(
+                            bs, pages
                         ),
-                        forward_metadata=TRTLLMMHAMetadata(
-                            cache_seqlens_int32=torch.tensor([5, 9], dtype=torch.int32),
-                            max_seq_len_q=window,
-                            page_table=torch.arange(bs * pages, dtype=torch.int32).view(
-                                bs, pages
-                            ),
-                            is_ragged_verify=False,
-                        ),
+                        is_ragged_verify=False,
                     )
                     layer = SimpleNamespace(
                         layer_id=0,

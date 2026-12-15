@@ -144,26 +144,38 @@ def _comm(**predicates):
 def test_all_reduce_method_names_the_path_all_reduce_takes(
     expected, fields, flashinfer
 ):
-    group = parallel_state.GroupCoordinator.__new__(parallel_state.GroupCoordinator)
+    # A two-rank group with every communicator off; the process groups are mocked.
+    with (
+        patch.dict("os.environ", {"LOCAL_SIZE": "2"}),
+        patch.object(torch.distributed, "get_rank", return_value=0),
+        patch.object(torch.distributed, "new_group", return_value=Mock()),
+        patch.object(
+            parallel_state,
+            "_group_coordinator_device",
+            return_value=torch.device("cpu"),
+        ),
+    ):
+        group = parallel_state.GroupCoordinator(
+            group_ranks=[[0, 1]],
+            local_rank=0,
+            torch_distributed_backend="gloo",
+            use_pynccl=False,
+            use_mscclpp=False,
+            use_custom_allreduce=False,
+            use_torch_symm_mem_all_reduce=False,
+            use_hpu_communicator=False,
+            use_xpu_communicator=False,
+            group_name="all_reduce_method",
+        )
     pynccl = SimpleNamespace(
         available=True, change_state=Mock(return_value=nullcontext()), all_reduce=Mock()
     )
-    group.__dict__.update(
-        world_size=2,
-        local_size=2,
-        unique_name="tp:0",
-        hpu_communicator=None,
-        xpu_communicator=None,
-        pynccl_comm=pynccl,
-        pymscclpp_comm=None,
-        ca_comm=fields.get("ca_comm"),
-        pcie_ipc_comm=None,
-        qr_comm=fields.get("qr_comm"),
-        torch_symm_mem_comm=None,
-        is_symmetric_memory_enabled=lambda: fields.get("symmetric", False),
-        debug_check_symmetric_mempool=Mock(),
-        _can_use_flashinfer_allreduce=Mock(return_value=flashinfer),
-    )
+    group.pynccl_comm = pynccl
+    group.ca_comm = fields.get("ca_comm")
+    group.qr_comm = fields.get("qr_comm")
+    group.is_symmetric_memory_enabled = lambda: fields.get("symmetric", False)
+    group.debug_check_symmetric_mempool = Mock()
+    group._can_use_flashinfer_allreduce = Mock(return_value=flashinfer)
     # Not on CPU, so the device dispatch is taken.
     input_ = torch.empty(8, device="meta")
     with (
