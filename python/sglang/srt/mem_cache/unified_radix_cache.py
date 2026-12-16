@@ -700,8 +700,6 @@ class UnifiedRadixCache(BasePrefixCache):
                     self.cache_controller.storage_write_fence = (
                         self._fence_storage_write
                     )
-                if self.storage_touch_on_hit is not None:
-                    self.storage_touch_on_hit.removed = retention.removed
                 logger.info(
                     "HiCache SWA storage window retention: newest %d windows per path",
                     windows_per_path,

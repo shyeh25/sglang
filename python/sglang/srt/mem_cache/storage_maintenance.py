@@ -68,7 +68,7 @@ class StorageMaintenance:
     LOG_INTERVAL_S = 60.0
     # Delays before removing a held page again; Mooncake's default read lease
     # is 10 s.
-    RETRY_DELAYS_S = (10.0, 20.0, 40.0)
+    RETRY_DELAYS_S = ()
     # How often a storage write still waiting on a removal call warns.
     WRITE_WAIT_LOG_S = 60.0
 
