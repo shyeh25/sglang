@@ -9,11 +9,10 @@ changes what a lookup returns beyond a later miss.
 
 A removal is never forced: a page a reader holds (e.g. under a Mooncake read
 lease, which a touch grants too) stays, so a read in progress is never cut
-short. The worker removes such a page again after RETRY_DELAYS_S and, once
-they run out, leaves it to the backend's own eviction. A page written to
-storage again is left out of every removal decided before (cancel_removals),
-and its write waits for a removal call still running for it
-(wait_for_removals, on the writer's thread).
+short; it is counted and left to the backend's own eviction. A page written
+to storage again is left out of every removal decided before
+(cancel_removals), and its write waits for a removal call still running for
+it (wait_for_removals, on the writer's thread).
 
 ``StorageTouchOnHit`` (SGLANG_HICACHE_STORAGE_TOUCH_INTERVAL) touches the
 stored copy of a prefix the device tier serves. A device hit never reaches storage,
@@ -27,7 +26,6 @@ rank touches its own rank-suffixed objects), so ranks need not agree on it.
 
 from __future__ import annotations
 
-import heapq
 import logging
 import queue
 import threading
@@ -39,9 +37,6 @@ from sglang.srt.mem_cache.hicache_storage import PoolName, PoolTransfer
 
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.hicache_storage import HiCacheStorage
-    from sglang.srt.mem_cache.unified_cache.swa_storage_retention import (
-        RemovedWindowPages,
-    )
     from sglang.srt.mem_cache.unified_cache.unified_tree_core_interface import (
         NodeId,
     )
@@ -66,9 +61,6 @@ class StorageMaintenance:
     # Same bound as the stop of the HiCache storage workers.
     PAUSE_TIMEOUT_S = 60.0
     LOG_INTERVAL_S = 60.0
-    # Delays before removing a held page again; Mooncake's default read lease
-    # is 10 s.
-    RETRY_DELAYS_S = (10.0, 20.0, 40.0)
     # How often a storage write still waiting on a removal call warns.
     WRITE_WAIT_LOG_S = 60.0
 
@@ -77,13 +69,11 @@ class StorageMaintenance:
         backend_fn: Callable[[], Optional[HiCacheStorage]],
         *,
         synchronous: bool = False,
-        clock: Callable[[], float] = time.monotonic,
     ):
         # The backend is resolved per operation: storage can be attached and
         # detached at runtime.
         self._backend_fn = backend_fn
         self._synchronous = synchronous
-        self._clock = clock
         self._queue: queue.Queue = queue.Queue(maxsize=self.QUEUE_LIMIT)
         self._thread: Optional[threading.Thread] = None
         self._thread_lock = threading.Lock()
@@ -91,14 +81,9 @@ class StorageMaintenance:
         # queued before the last pause() is skipped.
         self._apply_lock = threading.Lock()
         self._generation = 0
-        # Held removals as (due, seq, pool, pages, attempt, token): the worker
-        # uses them under _apply_lock, a synchronous caller directly. One whose
-        # removal decision was dropped or cancelled since removes nothing.
-        self._retries: list = []
-        self._retry_seq = 0
         # Under _fence: (pool, page) -> token of the removal decided for it,
-        # until it is removed, given up or written again; and the pages a
-        # removal call is running for.
+        # until its removal call is over or it is written again; and the pages
+        # a removal call is running for.
         self._fence = threading.Condition()
         self._removing: dict[tuple[str, str], int] = {}
         self._removing_now: set[tuple[str, str]] = set()
@@ -110,8 +95,8 @@ class StorageMaintenance:
             "remove_ops": 0,
             "remove_pages": 0,
             "remove_misses": 0,
+            # Pages a reader held: left to the backend's own eviction.
             "remove_held": 0,
-            "remove_abandoned": 0,
             "touch_ops": 0,
             "touch_pages": 0,
             "touch_misses": 0,
@@ -152,7 +137,7 @@ class StorageMaintenance:
             return
         token = self._decide_removal(pool, pages) if op == REMOVE else 0
         if self._synchronous:
-            self._apply(op, pool, pages, self._generation, token)
+            self._apply(op, pool, pages, token)
             return
         self._ensure_thread()
         try:
@@ -174,31 +159,11 @@ class StorageMaintenance:
 
     def _run(self) -> None:
         while True:
-            try:
-                item = self._queue.get(timeout=self._retry_wait())
-            except queue.Empty:
-                item = None
+            generation, op, pool, pages, token = self._queue.get()
             with self._apply_lock:
-                if item is not None:
-                    generation, op, pool, pages, token = item
-                    if generation == self._generation:
-                        self._apply(op, pool, pages, generation, token)
-                self.run_due_retries()
+                if generation == self._generation:
+                    self._apply(op, pool, pages, token)
             self._maybe_log()
-
-    def _retry_wait(self) -> Optional[float]:
-        with self._apply_lock:
-            if not self._retries:
-                return None
-            return max(0.0, self._retries[0][0] - self._clock())
-
-    def run_due_retries(self) -> None:
-        """Remove again the held pages whose delay is over (the worker calls
-        this; with ``synchronous`` the caller does)."""
-        now = self._clock()
-        while self._retries and self._retries[0][0] <= now:
-            _, _, pool, pages, attempt, token = heapq.heappop(self._retries)
-            self._apply(REMOVE, pool, pages, self._generation, token, attempt)
 
     def pause(self) -> bool:
         """Before the backend is closed or replaced: stop taking operations,
@@ -207,8 +172,8 @@ class StorageMaintenance:
         return self.drop_pending()
 
     def drop_pending(self) -> bool:
-        """Drop the queued operations and held removals, and wait for the
-        running one. False when it is still running after PAUSE_TIMEOUT_S."""
+        """Drop the queued operations and wait for the running one. False when
+        it is still running after PAUSE_TIMEOUT_S."""
         self._generation += 1
         with self._fence:
             self._removing.clear()
@@ -224,7 +189,6 @@ class StorageMaintenance:
                 self.PAUSE_TIMEOUT_S,
             )
             return False
-        self._retries.clear()
         self._apply_lock.release()
         return True
 
@@ -233,7 +197,7 @@ class StorageMaintenance:
 
     def cancel_removals(self, pool: PoolName, page_hashes: Iterable[str]) -> None:
         """``page_hashes`` of ``pool`` are staged to be written to storage
-        again: drop the removals decided for them before, queued or held. A
+        again: drop the removals decided for them before and still queued. A
         removal call already running for them is waited out by the write
         (wait_for_removals)."""
         name = _pool_name(pool)
@@ -296,18 +260,14 @@ class StorageMaintenance:
             self._removing_now.update((name, p) for p in mine)
         return mine
 
-    def _settle(
-        self, pool: PoolName, pages: list[str], token: int, keep: Iterable[str] = ()
-    ) -> None:
-        """The removal call for ``pages`` is over; all but ``keep`` (to be
-        removed again) are done."""
+    def _settle(self, pool: PoolName, pages: list[str], token: int) -> None:
+        """The removal call for ``pages`` is over."""
         name = _pool_name(pool)
-        keep = set(keep)
         with self._fence:
             for page in pages:
                 key = (name, page)
                 self._removing_now.discard(key)
-                if page not in keep and self._removing.get(key) == token:
+                if self._removing.get(key) == token:
                     del self._removing[key]
             self._fence.notify_all()
 
@@ -316,9 +276,7 @@ class StorageMaintenance:
         op: str,
         pool: PoolName,
         pages: list[str],
-        generation: int,
         token: int = 0,
-        attempt: int = 0,
     ) -> None:
         backend = self._backend_fn()
         if op == REMOVE:
@@ -345,52 +303,19 @@ class StorageMaintenance:
                 self._settle(pool, pages, token)
             return
         if op == TOUCH:
-            self._count(TOUCH, pool, 1, len(pages), int(misses))
+            self._count(TOUCH, pool, len(pages), int(misses))
             return
-        # A retry counts its misses, not another op or its pages again.
-        first = attempt == 0
-        self._count(REMOVE, pool, int(first), len(pages) if first else 0, result.misses)
-        held = result.held
-        if held and not self._hold(pool, held, attempt, generation, token):
-            held = []
-        self._settle(pool, pages, token, held)
+        self._count(REMOVE, pool, len(pages), result.misses)
+        self.stats["remove_held"] += len(result.held)
+        self._settle(pool, pages, token)
 
-    def _hold(
-        self, pool: PoolName, held: list[str], attempt: int, generation: int, token: int
-    ) -> bool:
-        """Schedule ``held`` to be removed again; False when it is not."""
-        self.stats["remove_held"] += len(held)
-        if generation != self._generation:  # dropped while the call ran
-            return False
-        if (
-            attempt >= len(self.RETRY_DELAYS_S)
-            or len(self._retries) >= self.QUEUE_LIMIT
-        ):
-            self.stats["remove_abandoned"] += len(held)
-            return False
-        self._retry_seq += 1
-        heapq.heappush(
-            self._retries,
-            (
-                self._clock() + self.RETRY_DELAYS_S[attempt],
-                self._retry_seq,
-                pool,
-                list(held),
-                attempt + 1,
-                token,
-            ),
-        )
-        return True
-
-    def _count(
-        self, op: str, pool: PoolName, ops: int, pages: int, misses: int
-    ) -> None:
-        self.stats[f"{op}_ops"] += ops
+    def _count(self, op: str, pool: PoolName, pages: int, misses: int) -> None:
+        self.stats[f"{op}_ops"] += 1
         self.stats[f"{op}_pages"] += pages
         self.stats[f"{op}_misses"] += misses
         name = _pool_name(pool)
         counts = self.pool_stats.setdefault((op, name), [0, 0, 0])
-        counts[0] += ops
+        counts[0] += 1
         counts[1] += pages
         counts[2] += misses
 
@@ -400,11 +325,9 @@ class StorageMaintenance:
             return
         self._last_log = now
         logger.info(
-            "HiCache storage maintenance: %s qsize=%d retries=%d "
-            "by_pool(ops/pages/misses): %s",
+            "HiCache storage maintenance: %s qsize=%d by_pool(ops/pages/misses): %s",
             " ".join(f"{k}={v}" for k, v in self.stats.items()),
             self._queue.qsize(),
-            len(self._retries),
             " ".join(
                 f"{op}:{pool}={n}/{p}/{m}"
                 for (op, pool), (n, p, m) in self.pool_stats.items()
@@ -429,10 +352,6 @@ class StorageTouchOnHit:
         self.interval_s = interval_s
         self._maintenance = maintenance
         self._touched_at: OrderedDict[NodeId, float] = OrderedDict()
-        # Window pages SGLANG_HICACHE_STORAGE_SWA_WINDOWS_PER_PATH removed (or is
-        # removing) from storage: never touched, since a touch would make the
-        # backend hold them against the removal.
-        self.removed: Optional[RemovedWindowPages] = None
         self._last_log = time.monotonic()
         self.touches = 0
         self.pages = 0
@@ -449,8 +368,7 @@ class StorageTouchOnHit:
         """Touch, in storage, the pages of every node on the root path of
         ``node_id`` not touched within the interval: the Full KV pages and the
         pages of each KV-indexed sidecar; when the deepest node is among them,
-        also the window ending there in every window pool and its sidecars,
-        minus the pages of it already removed."""
+        also the window ending there in every window pool and its sidecars."""
         if not self._maintenance.supports(TOUCH):
             return
         tree_core = self._cache.tree_core
@@ -494,11 +412,8 @@ class StorageTouchOnHit:
                 maintenance.touch(spec.pool_name, stale_pages)
         if deepest_stale:
             tail.reverse()
-            removed = self.removed
             for pool, window_pages in windows:
                 pages = tail[-window_pages:]
-                if removed is not None:
-                    pages = [page for page in pages if (pool, page) not in removed]
                 maintenance.touch(pool, pages)
                 for spec in specs:
                     if spec.indices_from_pool == pool:

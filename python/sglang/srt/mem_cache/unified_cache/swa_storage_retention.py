@@ -78,9 +78,6 @@ class RemovedWindowPages:
     def __len__(self) -> int:
         return len(self._pages)
 
-    def __contains__(self, pool_page: tuple[PoolName, str]) -> bool:
-        return pool_page in self._pages
-
     def clear(self) -> None:
         self._pages.clear()
 

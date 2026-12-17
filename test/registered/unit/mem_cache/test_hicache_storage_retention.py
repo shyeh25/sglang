@@ -480,103 +480,27 @@ class TestStorageMaintenance(CustomTestCase):
             maintenance.touch(KV, ["b"])
         self.assertEqual(maintenance.stats["dropped"], 1)
 
-    def _held_maintenance(self, backend):
-        clock = _Clock()
-        maintenance = StorageMaintenance(lambda: backend, synchronous=True, clock=clock)
-        return maintenance, clock
-
-    def test_a_held_page_is_removed_again_after_the_delay(self):
+    def test_a_held_page_is_counted_and_left_to_the_backend(self):
         backend = _Backend(held={"a"})
-        maintenance, clock = self._held_maintenance(backend)
+        maintenance = _sync_maintenance(backend)
         maintenance.remove(SWA, ["a", "b"])
-        backend.held.clear()  # the reader's lease runs out
-        clock.now += StorageMaintenance.RETRY_DELAYS_S[0] - 0.1
-        maintenance.run_due_retries()
         self.assertEqual([c[1] for c in backend.calls], [["a", "b"]])
-        clock.now += 0.1
-        maintenance.run_due_retries()
-        self.assertEqual([c[1] for c in backend.calls], [["a", "b"], ["a"]])
-        self.assertEqual(maintenance._retries, [])
         stats = maintenance.stats
         self.assertEqual(
             (
                 stats["remove_ops"],
                 stats["remove_pages"],
                 stats["remove_held"],
-                stats["remove_abandoned"],
+                stats["remove_misses"],
             ),
             (1, 2, 1, 0),
         )
         self.assertEqual(maintenance.pool_stats, {("remove", "swa"): [1, 2, 0]})
 
-    def test_a_page_held_past_the_last_delay_is_left_to_the_backend(self):
-        backend = _Backend(held={"a"})
-        maintenance, clock = self._held_maintenance(backend)
-        maintenance.remove(SWA, ["a"])
-        for delay in StorageMaintenance.RETRY_DELAYS_S:
-            clock.now += delay
-            maintenance.run_due_retries()
-        self.assertEqual(len(backend.calls), 1 + len(StorageMaintenance.RETRY_DELAYS_S))
-        self.assertEqual(maintenance._retries, [])
-        self.assertEqual(maintenance._removing, {})
-        self.assertEqual(
-            (maintenance.stats["remove_held"], maintenance.stats["remove_abandoned"]),
-            (1 + len(StorageMaintenance.RETRY_DELAYS_S), 1),
-        )
-
-    def test_dropping_pending_work_drops_held_removals(self):
-        for drop in ("drop_pending", "pause"):
-            with self.subTest(drop=drop):
-                backend = _Backend(held={"a"})
-                maintenance, clock = self._held_maintenance(backend)
-                maintenance.remove(SWA, ["a"])
-                self.assertTrue(getattr(maintenance, drop)())
-                self.assertEqual(maintenance._retries, [])
-                clock.now += max(StorageMaintenance.RETRY_DELAYS_S)
-                maintenance.run_due_retries()
-                self.assertEqual(len(backend.calls), 1)
-
-    def test_a_held_removal_queued_before_a_drop_is_skipped(self):
-        backend = _Backend(held={"a"})
-        maintenance, clock = self._held_maintenance(backend)
-        maintenance.remove(SWA, ["a"])
-        stale = list(maintenance._retries)
-        maintenance.drop_pending()
-        maintenance._retries.extend(stale)  # one the worker popped just before
-        clock.now += StorageMaintenance.RETRY_DELAYS_S[0]
-        maintenance.run_due_retries()
-        self.assertEqual(len(backend.calls), 1)
-
-    def test_too_many_held_removals_are_left_to_the_backend(self):
-        class Small(StorageMaintenance):
-            QUEUE_LIMIT = 1
-
-        backend = _Backend(held={"a", "b"})
-        maintenance = Small(lambda: backend, synchronous=True, clock=_Clock())
-        maintenance.remove(SWA, ["a"])
-        maintenance.remove(SWA, ["b"])
-        self.assertEqual(len(maintenance._retries), 1)
-        self.assertEqual(maintenance.stats["remove_abandoned"], 1)
-
-    def test_background_thread_retries_a_held_page(self):
-        class Quick(StorageMaintenance):
-            RETRY_DELAYS_S = (0.05,)
-
-        backend = _Backend(held={"a"})
-        maintenance = Quick(lambda: backend)
-        maintenance.remove(SWA, ["a"])
-        deadline = time.monotonic() + 10
-        while not backend.calls and time.monotonic() < deadline:
-            time.sleep(0.01)
-        backend.held.clear()
-        while len(backend.calls) < 2 and time.monotonic() < deadline:
-            time.sleep(0.01)
-        self.assertEqual([c[1] for c in backend.calls], [["a"], ["a"]])
-        self.assertEqual(maintenance.stats["remove_abandoned"], 0)
-
     def test_a_settled_removal_decision_is_forgotten(self):
         cases = {
             "removed": _Backend(),
+            "held": _Backend(held={"a"}),
             "missing": _Backend(misses=1),
             "failed": _Backend(error=RuntimeError("boom")),
         }
@@ -597,32 +521,20 @@ class TestStorageMaintenance(CustomTestCase):
             maintenance.remove(SWA, ["b"])
         self.assertEqual(set(maintenance._removing), {("swa", "a")})
 
-    def test_a_page_written_again_is_not_removed_by_an_earlier_decision(self):
-        backend = _Backend(held={"a", "b"})
-        maintenance, clock = self._held_maintenance(backend)
-        maintenance.remove(SWA, ["a", "b"])
-        maintenance.cancel_removals(SWA, ["a"])  # "a" is written again
-        backend.held.clear()
-        clock.now += StorageMaintenance.RETRY_DELAYS_S[0]
-        maintenance.run_due_retries()
-        self.assertEqual([c[1] for c in backend.calls], [["a", "b"], ["b"]])
-        self.assertEqual(maintenance._removing, {})
-        maintenance.remove(SWA, ["a"])  # a later decision stands
-        self.assertEqual(backend.calls[-1][1], ["a"])
-
     def test_a_queued_removal_skips_a_page_written_again(self):
         backend = _Backend()
         maintenance = StorageMaintenance(lambda: backend)
-        with maintenance._apply_lock:  # the worker waits to run it
+        with maintenance._apply_lock:  # the worker waits to run them
             maintenance.remove(SWA, ["a", "b"])
             maintenance.cancel_removals(SWA, ["b"])
-        self.assertTrue(_wait_for(lambda: backend.calls))
-        self.assertEqual([c[1] for c in backend.calls], [["a"]])
+            maintenance.remove(SWA, ["b"])  # a later decision stands
+        self.assertTrue(_wait_for(lambda: len(backend.calls) == 2))
+        self.assertEqual([c[1] for c in backend.calls], [["a"], ["b"]])
+        self.assertTrue(_wait_for(lambda: not maintenance._removing))
 
     def test_a_write_waits_for_a_running_removal_of_its_pages(self):
         backend = _BlockingBackend(held={"a"})
-        clock = _Clock()
-        maintenance = StorageMaintenance(lambda: backend, clock=clock)
+        maintenance = StorageMaintenance(lambda: backend)
         maintenance.remove(SWA, ["a", "b"])
         self.assertTrue(backend.started.wait(10))
         maintenance.cancel_removals(SWA, ["a"])  # never waits
@@ -637,9 +549,7 @@ class TestStorageMaintenance(CustomTestCase):
         maintenance.wait_for_removals([(SWA, ["c"]), ("swa", [])])  # no wait
         backend.release.set()
         self.assertTrue(written.wait(10))
-        clock.now += max(StorageMaintenance.RETRY_DELAYS_S)
-        with maintenance._apply_lock:
-            maintenance.run_due_retries()
+        with maintenance._apply_lock:  # the call is over
             self.assertEqual(maintenance._removing, {})
         self.assertEqual(len(backend.calls), 1)
 
@@ -683,86 +593,26 @@ class TestStorageMaintenance(CustomTestCase):
         backend.release.set()
         self.assertTrue(written.wait(10))
 
-    def test_a_held_result_after_a_drop_gave_up_is_not_retried(self):
+    def test_a_held_result_after_a_drop_gave_up_is_settled(self):
         class Short(StorageMaintenance):
             PAUSE_TIMEOUT_S = 0.01
 
         backend = _BlockingBackend(held={"a"})
-        clock = _Clock()
-        maintenance = Short(lambda: backend, clock=clock)
+        maintenance = Short(lambda: backend)
         maintenance.remove(SWA, ["a"])
         self.assertTrue(backend.started.wait(10))
         with self.assertLogs(storage_maintenance.logger, level=logging.WARNING):
             self.assertFalse(maintenance.pause())
+        self.assertIn(("swa", "a"), maintenance._removing_now)
         backend.release.set()
         self.assertTrue(_wait_for(lambda: maintenance.stats["remove_held"]))
-        clock.now += max(StorageMaintenance.RETRY_DELAYS_S)
         with maintenance._apply_lock:  # the call is over
-            self.assertEqual(maintenance._retries, [])
-            maintenance.run_due_retries()
+            self.assertEqual(maintenance._removing, {})
+            self.assertEqual(maintenance._removing_now, set())
         self.assertEqual(len(backend.calls), 1)
-
-    def test_a_touch_queued_before_a_removal_holds_it_until_the_retry(self):
-        class Quick(StorageMaintenance):
-            RETRY_DELAYS_S = (1.5,)
-
-        backend = _LeaseBackend(time.monotonic)
-        backend.LEASE_S = 1.0
-        backend.stored = {(SWA, "a")}
-        maintenance = Quick(lambda: backend)
-        with maintenance._apply_lock:  # both wait in the queue, in order
-            maintenance.touch(SWA, ["a"])
-            maintenance.remove(SWA, ["a"])
-        self.assertTrue(_wait_for(lambda: not backend.stored))
-        stats = maintenance.stats
-        self.assertEqual(
-            (
-                stats["touch_ops"],
-                stats["remove_held"],
-                stats["remove_misses"],
-                stats["remove_abandoned"],
-            ),
-            (1, 1, 0, 0),
-        )
 
 
 # ---------------------------------------------------------------- touch on hit
-
-
-class _LeaseBackend(_Backend):
-    """Like Mooncake: a touch leases the stored pages it finds for LEASE_S, and
-    a removal leaves a leased page in place and reports it held."""
-
-    LEASE_S = 10.0
-
-    def __init__(self, clock):
-        super().__init__()
-        self._clock = clock
-        self.stored = set()
-        self._lease_until = {}
-
-    def batch_touch_v2(
-        self, keys, pool_transfers=None, extra_info=None, *, include_kv=True
-    ):
-        pool = pool_transfers[0].name if pool_transfers else KV
-        found = [k for k in keys if (pool, k) in self.stored]
-        for k in found:
-            self._lease_until[(pool, k)] = self._clock() + self.LEASE_S
-        return len(keys) - len(found)
-
-    def batch_remove_v2(
-        self, keys, pool_transfers=None, extra_info=None, *, include_kv=True
-    ):
-        pool = pool_transfers[0].name if pool_transfers else KV
-        result = BatchRemoveResult()
-        for k in keys:
-            if (pool, k) not in self.stored:
-                result.misses += 1
-            elif self._lease_until.get((pool, k), 0.0) > self._clock():
-                result.held.append(k)
-            else:
-                self.stored.discard((pool, k))
-        return result
 
 
 def _touch_cache(tree, *, window_pages_=3, specs=()):
@@ -815,49 +665,6 @@ class TestStorageTouchOnHit(CustomTestCase):
             ],
         )
         self.assertEqual((self.touch.touches, self.touch.pages), (1, 6))
-
-    def test_removed_window_pages_are_not_touched(self):
-        self.touch.removed = RemovedWindowPages()
-        self.touch.removed.add(SWA, ["n2.1"])
-        self.touch.on_device_hit(3)
-        path = _pages("n3") + _pages("n2") + _pages("n1")
-        window = ["n3.0", "n3.1"]
-        self.assertEqual(
-            self._touched(),
-            [
-                (KV, path),
-                (PoolName.DRAFT, path),
-                (SWA, window),
-                (PoolName.DRAFT_SWA, window),
-            ],
-        )
-
-    def test_a_removal_after_a_touch_waits_out_the_lease(self):
-        # The touch at a turn's start leases the window that the turn's own
-        # write ack then removes: the removal is held, the touch at the next
-        # hit skips the removed page, and the retry removes it.
-        backend = _LeaseBackend(self.clock)
-        backend.stored = {(SWA, page) for page in ("n2.1", "n3.0", "n3.1")}
-        maintenance = StorageMaintenance(
-            lambda: backend, synchronous=True, clock=self.clock
-        )
-        touch = StorageTouchOnHit(_touch_cache(self.tree), 10.0, maintenance)
-        touch.removed = RemovedWindowPages()
-        touch.on_device_hit(3)
-        self.clock.now += 2
-        touch.removed.add(SWA, ["n2.1"])
-        maintenance.remove(SWA, ["n2.1"])
-        self.assertIn((SWA, "n2.1"), backend.stored)
-        self.clock.now += 9  # the node is stale again; the first lease ran out
-        touch.on_device_hit(3)
-        self.clock.now += 1  # the retry is due
-        maintenance.run_due_retries()
-        self.assertEqual(backend.stored, {(SWA, "n3.0"), (SWA, "n3.1")})
-        stats = maintenance.stats
-        self.assertEqual(
-            (stats["remove_held"], stats["remove_abandoned"], stats["remove_misses"]),
-            (1, 0, 0),
-        )
 
     def test_each_node_is_touched_at_most_once_per_interval(self):
         self.touch.on_device_hit(3)
@@ -1197,24 +1004,21 @@ class TestBufferPipelineHooks(CustomTestCase):
         ):
             return pipeline._stage_backup_intent(intent, MagicMock(), [], keys_by_pool)
 
-    def test_a_rewrite_staged_while_a_removal_is_held_keeps_the_page(self):
-        backend = _Backend(held=set(_pages("n1")))
-        clock = _Clock()
-        maintenance = StorageMaintenance(lambda: backend, synchronous=True, clock=clock)
+    def test_a_staged_rewrite_of_a_removed_window_cancels_its_removal(self):
+        maintenance = _sync_maintenance(self.backend)
         pipeline = _pipeline(self.tree)
         pipeline.swa_window_retention = SwaStorageWindowRetention(
             2, maintenance, pipeline.removed_window_pages
         )
-        self._ack_all(pipeline)  # n1's window is removed, but held
+        self._ack_all(pipeline)  # n1's window is removed
         keys = {KV: _pages("n1"), SWA: _pages("n1")}
-        self.assertFalse(self._stage(pipeline, keys, host_indices=None))
-        self.assertEqual(len(pipeline.removed_window_pages), 2)
-        self.assertTrue(self._stage(pipeline, keys, host_indices=MagicMock()))
+        with patch.object(maintenance, "cancel_removals") as cancel:
+            self.assertFalse(self._stage(pipeline, keys, host_indices=None))
+            self.assertEqual(len(pipeline.removed_window_pages), 2)
+            cancel.assert_not_called()
+            self.assertTrue(self._stage(pipeline, keys, host_indices=MagicMock()))
         self.assertEqual(len(pipeline.removed_window_pages), 0)
-        backend.held.clear()
-        clock.now += max(StorageMaintenance.RETRY_DELAYS_S)
-        maintenance.run_due_retries()
-        self.assertEqual([c[1] for c in backend.calls], [_pages("n1")])
+        cancel.assert_called_once_with(SWA, _pages("n1"))
 
     def test_the_backup_thread_runs_the_write_fence_first(self):
         controller = _controller()
@@ -1313,14 +1117,7 @@ class TestCacheWiring(CustomTestCase):
         retention = cache.buffer_pipeline.swa_window_retention
         self.assertEqual(retention.windows_per_path, 2)
         self.assertIs(retention.removed, cache.buffer_pipeline.removed_window_pages)
-        # A touch skips the window pages the retention removed.
-        self.assertIs(cache.storage_touch_on_hit.removed, retention.removed)
         self._check_write_fence(cache)
-
-    def test_a_touch_alone_skips_nothing(self):
-        cache = _hybrid_cache("python")
-        self._init(cache, touch=30.0)
-        self.assertIsNone(cache.storage_touch_on_hit.removed)
 
     def test_defaults_install_nothing(self):
         cache = _hybrid_cache("python")
