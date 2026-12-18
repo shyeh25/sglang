@@ -990,18 +990,6 @@ class Envs:
     # Buffer mode: store only the SWA window ending at each node (what a
     # prefetch ending there restores) instead of every SWA page.
     SGLANG_ENABLE_HICACHE_SWA_TAIL_ONLY_BACKUP = EnvBool(False)
-    # Seconds; > 0 touches (refreshes the retention of, e.g. a Mooncake lease)
-    # the stored pages on the path of a device-tier prefix hit, each tree node at
-    # most once per interval. Needs a storage backend that can touch pages.
-    SGLANG_HICACHE_STORAGE_TOUCH_INTERVAL = EnvFloat(0.0)
-    # Buffer mode on an SWA model: > 0 keeps only the newest this-many SWA
-    # windows of each root-to-node path in the storage backend and removes the
-    # older ones. Each node written to storage records the window ending at it,
-    # so a turn the tree splits (e.g. at the window edge) counts more than once.
-    # A device hit does not write a removed window back, so a request that
-    # later branches off at an older turn misses it in storage and recomputes
-    # from there. Needs a storage backend that can remove pages.
-    SGLANG_HICACHE_STORAGE_SWA_WINDOWS_PER_PATH = EnvInt(0)
     # Threads per rank reading one prefetch's storage batches in parallel; 1 reads
     # them in order. A value > 1 needs a thread-safe backend batch get.
     SGLANG_HICACHE_STORAGE_PREFETCH_IO_THREADS = EnvInt(1)

@@ -7,7 +7,7 @@ import threading
 import time
 import uuid
 from abc import ABC, abstractmethod
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Iterable, List, Optional, Sequence, Set
 
@@ -284,18 +284,6 @@ class SidecarPoolSpec:
         object.__setattr__(
             self, "indices_from_pool", host_pool_name(self.indices_from_pool)
         )
-
-
-@dataclass
-class BatchRemoveResult:
-    """What batch_remove_v2 could not remove."""
-
-    # Stored objects not removed for a reason other than a reader holding
-    # them; an object that is already gone counts as one.
-    misses: int = 0
-    # Keys with an object a reader holds (e.g. a Mooncake read lease); the
-    # backend kept it, and removing the key again later can succeed.
-    held: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -615,43 +603,6 @@ class HiCacheStorage(ABC):
         """
         pass
 
-    def supports_batch_remove(self) -> bool:
-        """Whether batch_remove_v2 drops stored pages."""
-        return False
-
-    def batch_remove_v2(
-        self,
-        keys: List[str],
-        pool_transfers: Optional[List[PoolTransfer]] = None,
-        extra_info: Optional[HiCacheStorageExtraInfo] = None,
-        *,
-        include_kv: bool = True,
-    ) -> BatchRemoveResult:
-        """Remove the pages ``keys``: their KV objects (unless ``include_kv`` is
-        False) and every component of each pool in ``pool_transfers``, as
-        batch_set_v1 / batch_set_v2 stored them. Never forced: an object a
-        reader holds stays and its key is reported in ``held``. A backend that
-        supports this also returns True from supports_batch_remove."""
-        raise NotImplementedError(f"{type(self).__name__} cannot remove pages")
-
-    def supports_batch_touch(self) -> bool:
-        """Whether batch_touch_v2 refreshes the retention of stored pages."""
-        return False
-
-    def batch_touch_v2(
-        self,
-        keys: List[str],
-        pool_transfers: Optional[List[PoolTransfer]] = None,
-        extra_info: Optional[HiCacheStorageExtraInfo] = None,
-        *,
-        include_kv: bool = True,
-    ) -> int:
-        """Refresh the backend's retention (lease, LRU age) of the pages ``keys``
-        without moving bytes; which objects are named follows batch_remove_v2.
-        Returns how many of those objects were not found. A backend that
-        supports this also returns True from supports_batch_touch."""
-        raise NotImplementedError(f"{type(self).__name__} cannot touch pages")
-
     # TODO: Deprecate
     @abstractmethod
     def batch_get(
@@ -932,44 +883,6 @@ class HiCacheStorageFailureInjector(HiCacheStorage):
         if self._inject_failure(func_name):
             return [False] * len(keys)
         return self._backend.batch_set_v1(keys, host_indices, extra_info)
-
-    def supports_batch_remove(self) -> bool:
-        return self._backend.supports_batch_remove()
-
-    def batch_remove_v2(
-        self,
-        keys: List[str],
-        pool_transfers: Optional[List[PoolTransfer]] = None,
-        extra_info: Optional[HiCacheStorageExtraInfo] = None,
-        *,
-        include_kv: bool = True,
-    ) -> BatchRemoveResult:
-        func_name = "batch_remove_v2"
-        self._inject_delay(func_name)
-        if self._inject_failure(func_name):
-            return BatchRemoveResult(misses=len(keys))
-        return self._backend.batch_remove_v2(
-            keys, pool_transfers, extra_info, include_kv=include_kv
-        )
-
-    def supports_batch_touch(self) -> bool:
-        return self._backend.supports_batch_touch()
-
-    def batch_touch_v2(
-        self,
-        keys: List[str],
-        pool_transfers: Optional[List[PoolTransfer]] = None,
-        extra_info: Optional[HiCacheStorageExtraInfo] = None,
-        *,
-        include_kv: bool = True,
-    ) -> int:
-        func_name = "batch_touch_v2"
-        self._inject_delay(func_name)
-        if self._inject_failure(func_name):
-            return len(keys)
-        return self._backend.batch_touch_v2(
-            keys, pool_transfers, extra_info, include_kv=include_kv
-        )
 
     def get(
         self,
