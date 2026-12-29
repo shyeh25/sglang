@@ -31,6 +31,7 @@ is ``sglang.srt.layers.communication.muse_spark_finalize_workspace``.
 
 import functools
 import math
+import os
 
 import torch
 
@@ -808,7 +809,11 @@ if HAS_CUTEDSL:
             ar_multicast: bool = False,
             ar_two_shot: bool = False,
             runtime_num_tokens: bool = False,
+            dynamic_m: bool = False,
         ):
+            # w12 SGLANG_FINALIZE_DYNAMIC_M: standalone only; layouts and grid take the
+            # run-time num_tokens (no RUNTIME_NUM_TOKENS_MAX cap).
+            self.dynamic_m = bool(dynamic_m) and ar_world_size == 0
             self.cfg = MOEFinalizeRMSNormConfig(
                 dtype, hidden_dim, hidden_dim_padded, threads_per_row, cluster_size
             )
@@ -877,7 +882,10 @@ if HAS_CUTEDSL:
             hidden_dim_padded = self.hidden_dim_padded
             # An exact build ignores the argument, kept for the ABI.
             total_tokens = self._token_count(num_tokens)
-            layout_tokens = self.layout_num_tokens
+            if cutlass.const_expr(self.dynamic_m):
+                layout_tokens = num_tokens
+            else:
+                layout_tokens = self.layout_num_tokens
 
             mGemm2 = cute.make_tensor(
                 gemm2_ptr,
@@ -1319,6 +1327,8 @@ if HAS_CUTEDSL:
     # =================================================================
 
     _compile_cache: dict = {}
+    # w12: SGLANG_FINALIZE_DYNAMIC_M=1 -> one standalone compile per launch config, not per M.
+    _FINALIZE_DYNAMIC_M = os.environ.get("SGLANG_FINALIZE_DYNAMIC_M", "0") == "1"
 
     def _get_compiled_kernel(
         dtype: type,
@@ -1367,8 +1377,9 @@ if HAS_CUTEDSL:
             raise ValueError(
                 "Controller count requires an AR workspace and must be nonnegative"
             )
-        runtime_num_tokens = bool(ar_world_size) and (
-            num_tokens <= RUNTIME_NUM_TOKENS_MAX
+        dynamic_m = ar_world_size == 0 and _FINALIZE_DYNAMIC_M
+        runtime_num_tokens = dynamic_m or (
+            bool(ar_world_size) and num_tokens <= RUNTIME_NUM_TOKENS_MAX
         )
         kernel_obj = MOEFinalizeRMSNormKernel(
             dtype,
@@ -1386,6 +1397,7 @@ if HAS_CUTEDSL:
             ar_multicast=ar_multicast,
             ar_two_shot=ar_two_shot,
             runtime_num_tokens=runtime_num_tokens,
+            dynamic_m=dynamic_m,
         )
         build_key = key
         if runtime_num_tokens:
