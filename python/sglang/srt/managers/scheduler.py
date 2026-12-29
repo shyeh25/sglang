@@ -4361,6 +4361,9 @@ class Scheduler(
             self.enable_unified_cache_external_linker
             and get_parallel().pp_size > 1
             and self.tree_cache.linker is not None
+            # The PP executor gives a new request its first match in its own pass
+            # (end_of_iteration), on every stage at once: no arrival-time match.
+            and self._pp_replay is None
         )
 
     def _bind_pp_linker_arrival(
