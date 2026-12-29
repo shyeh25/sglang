@@ -40,6 +40,10 @@ from sglang.kernels.ops.layernorm.muse_spark_norm_residual import (
 from sglang.kernels.ops.layernorm.muse_spark_norm_residual_jit import (
     fused_norm_residual,
 )
+from sglang.kernels.ops.layernorm.muse_spark_pp_boundary import (
+    pp_entry_norm,
+    pp_exit_split,
+)
 from sglang.kernels.ops.moe.muse_spark_routing import (
     FusedMuseSparkRouting,
 )
@@ -48,6 +52,7 @@ from sglang.srt.configs.muse_spark import (
     should_skip_weight_loading,
 )
 from sglang.srt.distributed import tensor_model_parallel_all_reduce
+from sglang.srt.distributed.utils import get_pp_indices
 from sglang.srt.environ import envs
 from sglang.srt.layers import layernorm_sp
 from sglang.srt.layers.attention.trtllm_mha_backend import TRTLLMHAAttnBackend
@@ -102,13 +107,13 @@ from sglang.srt.layers.quantization.unquant import bf16_gemm_dispatch
 from sglang.srt.layers.quantization.utils import is_layer_skipped
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.rotary_embedding import get_rope
-from sglang.srt.layers.utils.common import add_prefix
+from sglang.srt.layers.utils.common import PPMissingLayer, add_prefix, get_layer_id
 from sglang.srt.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
     get_embedding_tp_kwargs,
 )
-from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_executor.forward_context import (
     get_attn_backend,
     get_token_to_kv_pool,
@@ -431,6 +436,26 @@ def _fused_norm_boundary(
             residual_add, MuseSpark1xNormPreservingResidualConnection
         ),
     )
+
+
+class _PPStageExit:
+    """FFN boundary of a non-last PP stage's last layer. In place of (next attention
+    input, stream) it returns the new fp32 stream's bf16 (tail, head) PP split."""
+
+    def __init__(self, post_norm: nn.Module, residual_gate: nn.Module):
+        self.post_norm, self.residual_gate = post_norm, residual_gate
+
+    def __call__(self, stream, branch, branch_dtype=None):
+        gate = self.residual_gate
+        head, tail = pp_exit_split(
+            branch,
+            stream,
+            self.post_norm._get_effective_weight().to(branch.dtype),
+            gate._alpha.reshape(-1),
+            gate._beta.reshape(-1),
+            self.post_norm.eps,
+        )
+        return tail, head, None
 
 
 class MuseSpark1xRouter(nn.Module):
@@ -1565,7 +1590,16 @@ class MuseSpark1xModel(nn.Module):
         # torch.cuda.Stream() raises outright in a CPU-only build, so the CPU
         # path never builds one; _forward_experts skips the overlap there.
         side_stream = None if _is_cpu else torch.cuda.Stream()
+        self.pp_group = get_parallel().pp_group
+        self.start_layer, self.end_layer = get_pp_indices(
+            config.num_hidden_layers,
+            self.pp_group.rank_in_group,
+            self.pp_group.world_size,
+        )
         for layer_idx in range(config.num_hidden_layers):
+            if not self.start_layer <= layer_idx < self.end_layer:
+                self.layers.append(PPMissingLayer())
+                continue
             layer_prefix = add_prefix(f"layers.{layer_idx}", prefix)
             layer = MuseSpark1xDecoderLayer(
                 config,
@@ -1578,7 +1612,8 @@ class MuseSpark1xModel(nn.Module):
                 layer.mlp.side_stream = side_stream
             _install_pre_attn_norm(config, layer)
             self.layers.append(layer)
-        for layer, next_layer in zip(self.layers[:-1], self.layers[1:]):
+        local_layers = list(self.layers)[self.start_layer : self.end_layer]
+        for layer, next_layer in zip(local_layers[:-1], local_layers[1:]):
             layer.bind_next_pre_attn_norm(next_layer.input_layernorm)
         self._sp_moe_dispatcher = None
         self._finalize_ar_workspace = None
@@ -1605,7 +1640,7 @@ class MuseSpark1xModel(nn.Module):
                     "and AR."
                 )
             else:
-                moe_layers = [layer.mlp for layer in self.layers if layer.is_moe_layer]
+                moe_layers = [layer.mlp for layer in local_layers if layer.is_moe_layer]
                 comm = tp_group.ca_comm
                 if not moe_layers:
                     logger.warning("Finalize AR fusion unavailable: no MoE layers")
@@ -1642,7 +1677,7 @@ class MuseSpark1xModel(nn.Module):
             is_cuda()
             and get_parallel().moe_tp_size > 1
             and get_parallel().moe_tp_size == get_parallel().tp_size
-            and any(layer.is_moe_layer for layer in self.layers)
+            and any(layer.is_moe_layer for layer in local_layers)
         ):
             from flashinfer.comm import init_tp_moe_finalize_rmsnorm
 
@@ -1651,9 +1686,10 @@ class MuseSpark1xModel(nn.Module):
                     "FlashInfer TP MoE finalize is unavailable; expert TP uses a "
                     "separate all-reduce and finalize."
                 )
-        self.hopper_kernels = _hopper_kernels_enabled()
+        # The fused hopper tail assumes every layer is local.
+        self.hopper_kernels = _hopper_kernels_enabled() and self.pp_group.world_size == 1
         if layernorm_sp.layernorm_sp_enabled() and self.hopper_kernels:
-            moe_layers = [layer.mlp for layer in self.layers if layer.is_moe_layer]
+            moe_layers = [layer.mlp for layer in local_layers if layer.is_moe_layer]
             self.sp_buffers = sp_buffers = (
                 muse_spark_sp_experts.prepare(
                     get_parallel().tp_group,
@@ -1672,7 +1708,7 @@ class MuseSpark1xModel(nn.Module):
                 # Restored by resume_memory_occupation with the other model buffers.
                 table._skip_weight_check = True
                 self.register_buffer(f"_sp_{name}_ptr_table", table, persistent=False)
-            for i, layer in enumerate(self.layers):
+            for i, layer in enumerate(local_layers):
                 qkv, o = linears = [layer.self_attn.qkv_proj, layer.self_attn.o_proj]
                 # small SP forwards reuse the experts' receive buffers; never set with _sp_use_cutlass (elif below)
                 qkv._sp_ag_matmul, qkv._sp_ag_parity, qkv._sp_ag_push = (
@@ -1690,13 +1726,13 @@ class MuseSpark1xModel(nn.Module):
         elif layernorm_sp.layernorm_sp_enabled():
             # Scope CUTLASS collectives to Muse; leave the generic Qwen SP
             # path unchanged. Decode never calls the SP participant hooks.
-            for layer in self.layers:
+            for layer in local_layers:
                 linears = [layer.self_attn.qkv_proj, layer.self_attn.o_proj]
                 if not layer.is_moe_layer:
                     linears.extend([layer.mlp.gate_up_proj, layer.mlp.down_proj])
                 for linear in linears:
                     linear._sp_use_cutlass = True
-            moe_layers = [layer.mlp for layer in self.layers if layer.is_moe_layer]
+            moe_layers = [layer.mlp for layer in local_layers if layer.is_moe_layer]
             if moe_layers and not getattr(
                 get_parallel(), "enable_megamoe_for_layernorm_sp", False
             ):
@@ -1740,6 +1776,28 @@ class MuseSpark1xModel(nn.Module):
                     pre_norm_dtype=self.operator_dtype,
                 ),
             )
+        elif self.pp_group.world_size > 1:
+            # A stage's last layer has no next input norm: the last stage folds the
+            # final norm into its FFN boundary, the others emit the PP send's split.
+            last = local_layers[-1]
+            last._sp_ag_next, last._fused_ffn_boundary = (
+                None,
+                (
+                    functools.partial(
+                        _fused_norm_boundary(
+                            last.post_feedforward_layernorm,
+                            last.post_feedforward_residual_gate,
+                            self.norm,
+                        ),
+                        pre_norm_dtype=self.operator_dtype,
+                    )
+                    if self.pp_group.is_last_rank
+                    else _PPStageExit(
+                        last.post_feedforward_layernorm,
+                        last.post_feedforward_residual_gate,
+                    )
+                ),
+            )
 
     def forward(
         self,
@@ -1747,7 +1805,12 @@ class MuseSpark1xModel(nn.Module):
         positions: torch.Tensor,
         forward_batch: ForwardBatch,
         input_embeds: Optional[torch.Tensor] = None,
-    ) -> torch.Tensor:
+        pp_proxy_tensors: Optional[PPProxyTensors] = None,
+    ) -> Union[torch.Tensor, PPProxyTensors]:
+        if self.pp_group.world_size > 1:
+            return self._forward_pp(
+                input_ids, positions, forward_batch, input_embeds, pp_proxy_tensors
+            )
         hidden_states = (
             self.embed_tokens(input_ids) if input_embeds is None else input_embeds
         )
@@ -1796,6 +1859,80 @@ class MuseSpark1xModel(nn.Module):
         else:
             norm_input = stream.to(self.operator_dtype)
             hidden_states = self.norm(norm_input).to(self.operator_dtype)
+        if aux_hidden_states:
+            return hidden_states, self.pack_taps(aux_hidden_states)
+        return hidden_states
+
+    def _forward_pp(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        forward_batch: ForwardBatch,
+        input_embeds: Optional[torch.Tensor],
+        pp_proxy_tensors: Optional[PPProxyTensors],
+    ) -> Union[torch.Tensor, PPProxyTensors]:
+        """Pipeline-parallel forward of this stage's layers [start_layer, end_layer).
+
+        The fp32 residual stream crosses stages as two operator-dtype tensors (the
+        head and tail of ``pp_exit_split``); ``pp_entry_norm`` rebuilds it and the
+        stage's first input norm. A non-last stage returns the split (and the DFLASH
+        taps captured so far); the last stage folds the final norm into its last
+        layer's FFN boundary.
+        """
+        if self.pp_group.is_first_rank:
+            hidden_states = (
+                self.embed_tokens(input_ids) if input_embeds is None else input_embeds
+            )
+            if input_embeds is None and self.embed_norm is not None:
+                hidden_states = self.embed_norm(hidden_states)
+        else:
+            hidden_states = pp_proxy_tensors["hidden_states"]
+        sp_active = layernorm_sp.runs_sp(
+            forward_batch.forward_mode, hidden_states.shape[0]
+        )
+        if sp_active:
+            raise ValueError(
+                "Muse Spark pipeline parallelism does not support layernorm SP"
+            )
+        get_forward().set("sp_active", sp_active)
+        if self.pp_group.is_first_rank:
+            head, tail = hidden_states, None
+            aux_hidden_states = []
+        else:
+            # Preserve the fp32 residual stream across bf16 PP transfers.
+            head, tail = (
+                pp_proxy_tensors["hidden_states"],
+                pp_proxy_tensors["residual"],
+            )
+            relayed = pp_proxy_tensors.tensors.get("dspark_hidden_states")
+            aux_hidden_states = (
+                list(relayed.split(self.config.hidden_size, dim=-1))
+                if relayed is not None
+                else []
+            )
+        del hidden_states
+        input_norm = self.layers[self.start_layer].input_layernorm
+        layer_input = list(
+            pp_entry_norm(
+                head, tail, input_norm._get_effective_weight(), input_norm.eps
+            )
+        )
+        del head, tail
+        stream, attn_input, taps = self.run_layers(
+            positions,
+            layer_input,
+            forward_batch,
+            start=self.start_layer,
+            stop=self.end_layer,
+        )
+        aux_hidden_states.extend(taps)
+        if not self.pp_group.is_last_rank:
+            # The last layer's _PPStageExit returned the split: stream is the head.
+            proxy = {"hidden_states": stream, "residual": attn_input}
+            if aux_hidden_states:
+                proxy["dspark_hidden_states"] = torch.cat(aux_hidden_states, dim=-1)
+            return PPProxyTensors(proxy)
+        hidden_states = attn_input  # final norm applied by the last layer
         if aux_hidden_states:
             return hidden_states, self.pack_taps(aux_hidden_states)
         return hidden_states
@@ -1900,10 +2037,29 @@ class MuseSparkModel(nn.Module):
             config, quant_config, add_prefix("language_model", prefix)
         )
 
-    def forward(self, input_ids, positions, forward_batch, input_embeds=None):
+    def forward(
+        self,
+        input_ids,
+        positions,
+        forward_batch,
+        input_embeds=None,
+        pp_proxy_tensors=None,
+    ):
         return self.language_model(
-            input_ids, positions, forward_batch, input_embeds=input_embeds
+            input_ids,
+            positions,
+            forward_batch,
+            input_embeds=input_embeds,
+            pp_proxy_tensors=pp_proxy_tensors,
         )
+
+    @property
+    def start_layer(self):
+        return self.language_model.start_layer
+
+    @property
+    def end_layer(self):
+        return self.language_model.end_layer
 
     @property
     def layers(self):
@@ -1958,10 +2114,17 @@ class MuseSparkTextForCausalLM(nn.Module):
         positions: torch.Tensor,
         forward_batch: ForwardBatch,
         input_embeds: Optional[torch.Tensor] = None,
+        pp_proxy_tensors: Optional[PPProxyTensors] = None,
     ):
         hidden_states = self.model(
-            input_ids, positions, forward_batch, input_embeds=input_embeds
+            input_ids,
+            positions,
+            forward_batch,
+            input_embeds=input_embeds,
+            pp_proxy_tensors=pp_proxy_tensors,
         )
+        if isinstance(hidden_states, PPProxyTensors):
+            return hidden_states
         aux_hidden_states = None
         if self.capture_aux_hidden_states:
             hidden_states, aux_hidden_states = hidden_states
@@ -2019,6 +2182,21 @@ class MuseSparkTextForCausalLM(nn.Module):
     ) -> torch.Tensor:
         """Plugin hook point; keep the signature stable."""
         return layernorm_sp.sp_exit_gather(aux_hidden_states, num_tokens=num_tokens)
+
+    @property
+    def start_layer(self) -> int:
+        return self.model.language_model.start_layer
+
+    @property
+    def end_layer(self) -> int:
+        return self.model.language_model.end_layer
+
+    def get_pp_proxy_dspark_hidden_size(self) -> int:
+        language_model = self.model.language_model
+        return self.config.hidden_size * sum(
+            layer < language_model.start_layer
+            for layer in language_model.layers_to_capture
+        )
 
     def set_dflash_layers_to_capture(self, layer_ids: List[int]) -> None:
         """Capture the residual stream after each listed decoder layer.
@@ -2246,8 +2424,17 @@ class MuseSparkTextForCausalLM(nn.Module):
         stacked.append((".qkv_proj", ".gate_proj", "g"))
 
         skipped = 0
+        start_layer, end_layer = self.start_layer, self.end_layer
         for raw_name, loaded_weight in weights:
             name = raw_name
+            layer_id = get_layer_id(name)
+            if (
+                get_parallel().pp_size > 1
+                and layer_id is not None
+                and layer_id < self.config.num_hidden_layers
+                and not start_layer <= layer_id < end_layer
+            ):
+                continue
             if name.endswith((".self_attn.q_proj.weight", ".self_attn.k_proj.weight")):
                 # For below, using padding logic will have this "original_",
                 # and currently it only exists under CPU path. Thus no impacts on others paths.
@@ -2329,6 +2516,8 @@ class MuseSparkTextForCausalLM(nn.Module):
     @torch.no_grad()
     def post_load_weights(self) -> None:
         for layer in self.model.language_model.layers:
+            if isinstance(layer, PPMissingLayer):
+                continue
             for residual in (
                 layer.post_attention_residual_gate,
                 layer.post_feedforward_residual_gate,
@@ -2343,8 +2532,11 @@ class MuseSparkTextForCausalLM(nn.Module):
         else:
             # Layer 0's input norm reads the FP32 stream: an FP32 weight lets F.rms_norm
             # take its fused kernel instead of the unfused chain (as on ROCm). The Hopper
-            # path norms the BF16 embeddings and needs the BF16 weight.
-            first_norm = self.model.language_model.layers[0].input_layernorm
+            # path norms the BF16 embeddings and needs the BF16 weight. A PP stage's
+            # first local layer (pp_entry_norm reads its weight as FP32 too).
+            first_norm = self.model.language_model.layers[
+                self.start_layer
+            ].input_layernorm
             if first_norm._frozen_weight is not None:
                 object.__setattr__(
                     first_norm, "_frozen_weight", first_norm._frozen_weight.float()
@@ -2358,7 +2550,9 @@ class MuseSparkTextForCausalLM(nn.Module):
             ):
                 module.experts.prepare_trtllm_weights(module.experts.post_expert_norm)
         experts = [
-            m.mlp.experts for m in self.model.language_model.layers if m.is_moe_layer
+            m.mlp.experts
+            for m in self.model.language_model.layers
+            if not isinstance(m, PPMissingLayer) and m.is_moe_layer
         ]
         maybe_prepare_dynamic_guests(
             [e for e in experts if isinstance(e, MuseSpark1xFp4Experts)]
