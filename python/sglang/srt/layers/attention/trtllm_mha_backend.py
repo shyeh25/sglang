@@ -330,6 +330,15 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         self.req_to_token = model_runner.req_to_token_pool.req_to_token
         self.device = model_runner.device
 
+        # SGLANG_PREFILL_FMK=1 (overlay-fmk, 2026-12-09): TRT-LLM 74957's FMK context FMHA for
+        # full-attention FP8 prefill (and, with SGLANG_PREFILL_FMK_SWA=1, sliding-window FP8 prefill of
+        # >= 4096 new tokens on a non-decode server); every other call keeps trtllm-gen (see fmk_prefill.py).
+        self._fmk_prefill = None
+        from sglang.srt.layers.attention import fmk_prefill as _fmk_mod
+
+        if _fmk_mod.fmk_prefill_enabled() and not skip_prefill:
+            self._fmk_prefill = _fmk_mod.FmkPrefill(self.device, self.page_size)
+
         # XQA (SM90/SM120) consumes the legacy linear NVFP4 scale layout and
         # BF16 Q/O. TRT-LLM GenMHA (SM100) consumes physical HND scales and
         # requires FP8 Q/O.
@@ -1643,6 +1652,19 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 forward_batch, IdSpaceKind.SLIDING_WINDOW
             )
 
+        # K1 pmp64fmk: the FMK plan (host work, ~2.9 ms at 8192 tokens) is built here, before
+        # layer 0, under the gates forward_extend applies before it calls FMK.
+        if (
+            self._fmk_prefill is not None
+            and forward_batch.forward_mode in (ForwardMode.EXTEND, ForwardMode.MIXED)
+            and metadata.mixed_prefill_reqs < 0
+            and self._draft_kv_ring is None
+            and self.data_type == torch.float8_e4m3fn
+            and not self._forward_extend_uses_native_fp4(forward_batch)
+            and not is_cp_active(forward_batch)
+        ):
+            self._fmk_prefill.plan_ahead(metadata, forward_batch)
+
         self.forward_metadata = metadata
 
     def _init_fmha_v2_batch_pages(
@@ -2410,14 +2432,40 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                     )
                     o = out
                 else:
-                    o = _trtllm_context_attn(
-                        q,
-                        self.forward_metadata.cu_seqlens_q,
-                        self.forward_metadata.cache_seqlens_int32,
-                        self.forward_metadata.max_seq_len_q,
-                        cu_seqlens_kv=self.forward_metadata.cu_seqlens_k,
-                        out=out,
-                    )
+                    o = None
+                    if (
+                        self._fmk_prefill is not None
+                        and not uses_native_fp4
+                        and self._draft_kv_ring is None
+                        and self.data_type == torch.float8_e4m3fn
+                    ):
+                        o = self._fmk_prefill.maybe_run(
+                            q=q,
+                            layer=layer,
+                            forward_batch=forward_batch,
+                            metadata=self.forward_metadata,
+                            page_table=page_table,
+                            k_cache=k_cache_raw,
+                            v_cache=v_cache_raw,
+                            bmm1_scale=bmm1_scale,
+                            bmm2_scale=bmm2_scale,
+                            out=out,
+                            out_dtype=self.q_data_type,
+                            is_window_layer=(
+                                self._swa_kv_pool is not None
+                                and self._is_window_layer(layer)
+                            ),
+                            sinks=attention_sink,
+                        )
+                    if o is None:
+                        o = _trtllm_context_attn(
+                            q,
+                            self.forward_metadata.cu_seqlens_q,
+                            self.forward_metadata.cache_seqlens_int32,
+                            self.forward_metadata.max_seq_len_q,
+                            cu_seqlens_kv=self.forward_metadata.cu_seqlens_k,
+                            out=out,
+                        )
 
         if uses_native_fp4:
             o = self._finalize_nvfp4_output(o, forward_batch)
