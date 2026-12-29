@@ -26,7 +26,7 @@ from array import array
 from functools import partial
 from http import HTTPStatus
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Callable, List, Mapping, Optional
+from typing import TYPE_CHECKING, Callable, List, Mapping, Optional, Tuple
 
 import numpy as np
 import torch
@@ -874,6 +874,11 @@ class SchedulerDisaggregationPrefillMixin:
     Mixin for Scheduler to handle disaggregation prefill
     """
 
+    # SGLANG_DISAGG_PREFILL_RETRY_KEEPS_PLACE: the requests requeued after a failed
+    # KV load, in requeue order, until admitted. Every PP stage runs the same requeues
+    # in the same order. While it is empty, ranking and admission run as natively.
+    disagg_void_retries: Tuple[Req, ...] | List[Req] = ()
+
     # Rids whose last KV chunk this stage sent when its forward ended
     # (SGLANG_ENABLE_PP_PD_PREFILL_EARLY_SEND); the PP prefill loop sets a real set.
     disagg_prefill_early_sent_rids: frozenset = frozenset()
@@ -919,6 +924,14 @@ class SchedulerDisaggregationPrefillMixin:
         cache = self.tree_cache
         if req.pending_bootstrap and _uses_write_through_cache(cache):
             cache.advance_unpublished_req(req)
+            req.prefix_len = req.extend_end
+            return
+        if (
+            self.enable_unified_cache_external_linker
+            and req.rid in cache.linker.unverified_load_rids
+        ):
+            # Its external load is read at its batch's result, after this
+            # stash: until then its pages stay out of the tree.
             req.prefix_len = req.extend_end
             return
 
@@ -1422,6 +1435,16 @@ class SchedulerDisaggregationPrefillMixin:
 
         if copy_done is not None:
             copy_done.synchronize()
+        if (
+            self.enable_unified_cache_external_linker
+            and self.tree_cache.external_linker_finishes_itself
+        ):
+            # The forward is past its layer waits (PP synchronized on its event
+            # before this call): a failed load is known now, before any of the
+            # batch's KV goes to decode.
+            failed = self.tree_cache.drop_failed_external_loads(batch.reqs)
+            if self.chunked_req in failed:
+                self._pending_chunked_abort_req = self.chunked_req
         auxiliary_output_starts = (
             self.batch_result_processor.snapshot_auxiliary_output_starts(batch, result)
         )
@@ -1507,6 +1530,9 @@ class SchedulerDisaggregationPrefillMixin:
                         )
                     )
                 if sampling_mask_finish_reason is not None:
+                    if self._recover_failed_external_result(req):
+                        advance_logprob_pt(i, req)
+                        continue
                     req.request_finish(sampling_mask_finish_reason)
                     req.time_stats.trace_ctx.abort(
                         abort_info={"reason": sampling_mask_finish_reason.message}
@@ -1523,6 +1549,11 @@ class SchedulerDisaggregationPrefillMixin:
                     try:
                         req.grammar.accept_token(next_token_id)
                     except ValueError as e:
+                        if self._recover_failed_external_result(
+                            req, unaccepted_token=True
+                        ):
+                            advance_logprob_pt(i, req)
+                            continue
                         error_message = f"Grammar accept_token failed for req {req.rid} with token {next_token_id}: {e}"
                         prepare_abort(
                             req,
@@ -2235,6 +2266,9 @@ class SchedulerDisaggregationPrefillMixin:
     def send_kv(self, req: Req, end_idx: Optional[int] = None) -> None:
         """Send the request's KV computed so far, or up to end_idx. The send that
         reaches the end of the input is the request's last."""
+        if req.discard_output_reason is not None:
+            # An external load of its KV failed: nothing goes to decode.
+            return
         if end_idx is None:
             end_idx = min(req.extend_end, len(req.origin_input_ids))
         if end_idx == len(req.origin_input_ids) and self._forget_early_sent_last_chunk(
@@ -2592,6 +2626,172 @@ class SchedulerDisaggregationPrefillMixin:
                     **aux_kwargs,
                 )
         req.start_send_idx = end_idx
+
+    def _recover_failed_external_result(
+        self: Scheduler, req: Req, *, unaccepted_token: bool = False
+    ) -> bool:
+        """Park an invalid output whose linker coordinates pipeline recovery.
+
+        Only an existing result-error branch calls this. A later stage may
+        discover a failed read after an earlier stage receives its invalid
+        sampled token. Keep that request's schedule until all stages retry it.
+        """
+        if not self.enable_unified_cache_external_linker:
+            return False
+        handle = self.tree_cache.linker.cache_linker.handle_failed_result
+        if handle is None or not handle(req):
+            return False
+        if unaccepted_token:
+            # Grammar did not accept this token; retry must not roll it back.
+            req.output_ids.pop()
+        req.skip_radix_cache_insert = True
+        self.checkpoint_disagg_prefill(req)
+        move([req], self.disagg_prefill_transfer_queue)
+        if (
+            get_disagg().disaggregation_decode_allocation_policy
+            == "prefill_complete"
+        ):
+            req.disagg_kv_sender.mark_prefill_complete()
+        req.time_stats.set_prefill_transfer_queue_entry_time()
+        return True
+
+    def _force_eager_recompute_miss(self: Scheduler, req: Req) -> None:
+        """Cap this retry's native admission match until its first fresh chunk.
+
+        Policy probes also use this cap for their cached-token count. Chunk
+        continuations keep their own computed prefix and restore the original
+        method. No healthy request carries an override or tests a retry flag.
+        """
+
+        def max_prefix_len(input_len):
+            if req.extend_batch_idx == 0:
+                return 0
+            del req._compute_max_prefix_len
+            return req._compute_max_prefix_len(input_len)
+
+        req._compute_max_prefix_len = max_prefix_len
+
+    def requeue_failed_load(
+        self: Scheduler,
+        req: Req,
+        src=None,
+        *,
+        kept_at_decode: bool = False,
+        new_room=None,
+        hold_kv=None,
+    ) -> None:
+        """Retry a failed external read without changing the decode handshake.
+
+        Called only after the pipeline has no step in flight for this request
+        and, for the same room, any earlier stage's send has released its pages.
+        A fresh room's old sends only reach the old destination, which decode
+        keeps until every stage's drain proof. ``src`` is accepted
+        for callers shared with the source-list queue API; this tree's move
+        finds the owner directly. A stage already complete at decode keeps its
+        sender's cursor and conclusion; the caller withholds its retry's sends.
+        ``hold_kv`` (opt-in, the linker's): a read of the failed load may still
+        write the row's pages, so the row is detached and handed to it instead of
+        freed; the caller gives it back with ``release_held_kv`` once nothing
+        writes it. The request retries in a fresh row either way.
+        """
+        if new_room is not None and kept_at_decode:
+            raise ValueError("a fresh room cannot keep any old-room success")
+        self.tree_cache.finish(req.cache_request_handle, CacheRequestOutcome.ABORT)
+        session = self.tree_cache.session if new_room is not None else None
+        if session is not None and session.borrowed_slot(req) is not None:
+            # Old sends reach only the old room's destination, which decode
+            # keeps until their drain proof. Discard the failed turn's slot
+            # without claim_kv_row committing that turn as a session success.
+            # Keep its session and inflight turn; allocation lends a fresh slot.
+            req.detach_kv()
+            session.release_session(req.session.session_id)
+            kv_storage_of(
+                self.req_to_token_pool, self.token_to_kv_pool_allocator
+            ).end_network_transfer(req)
+        elif hold_kv is not None and req.kv.holds_kv and not req.kv.holds_mamba:
+            hold_kv(self._detach_failed_load_kv(req))
+        else:
+            release_kv_cache(req, self.tree_cache, checkpoint=False)
+        if req.output_ids:
+            if req.grammar is not None:
+                req.grammar.rollback(len(req.output_ids))
+                req.grammar.finished = False
+            if req.return_logprob:
+                req.logprob.output_token_logprobs_val.clear()
+                req.logprob.output_token_logprobs_idx.clear()
+                req.logprob.output_top_logprobs_val.clear()
+                req.logprob.output_top_logprobs_idx.clear()
+                req.logprob.output_token_ids_logprobs_val.clear()
+                req.logprob.output_token_ids_logprobs_idx.clear()
+            if req.return_sampling_mask:
+                req.sampling_mask_rows.take()
+        req.reset_for_retract()
+        req.output_ids = array("q")
+        req.customized_info = None
+        if new_room is not None:
+            self._force_eager_recompute_miss(req)
+            old_sender = req.disagg_kv_sender
+            # begin_eager_recompute opened it before this stage's DRAINED, so
+            # no metadata decode sent for the fresh room predates it.
+            req.disagg_kv_sender = old_sender.kv_mgr.eager_recompute_sender(
+                req.bootstrap_room, new_room
+            )
+            req.bootstrap_room = new_room
+            req.disagg_prefill_dp_rank = req.disagg_kv_sender.kv_mgr.attn_dp_rank
+            req.disagg_decode_prefix_len = 0
+            req.pending_bootstrap = True
+        if not kept_at_decode:
+            req.disagg_kv_sender.curr_idx = 0
+            req.kv_sent_on_transfer_info = False
+        req.start_send_idx = req.disagg_decode_prefix_len
+        req.end_send_idx = -1
+        req.early_send_prefix_end = None
+        req.hidden_states_tensor = None
+        req.output_dsa_topk_indices = None
+        req.clear_requested_finish()
+        req.discard_output_reason = None
+        req.time_stats.reset_prefill_retry_time()
+        req.advance_cache_request_handle()
+        req.storage_prefetch_retry_attempts = 0
+        req.storage_prefetch_last_match_len = None
+        req.time_stats.set_wait_queue_entry_time()
+        req.arrival_processed_tokens = self.processed_tokens_counter
+        if envs.SGLANG_DISAGG_PREFILL_RETRY_KEEPS_PLACE.get():
+            # Shortest-prefill-first would rank this forced miss by its whole
+            # prompt; it goes first instead, in requeue order, until admitted.
+            self.disagg_void_retries = [*self.disagg_void_retries, req]
+        move([req], self.waiting_queue, at=0)
+
+    def _detach_failed_load_kv(self: Scheduler, req: Req) -> Req:
+        """``release_kv_cache`` without its frees: the request leaves the tree and
+        its transfers end now; its row and pages go with the returned holder."""
+        tree = self.tree_cache
+        storage = kv_storage_of(self.req_to_token_pool, self.token_to_kv_pool_allocator)
+        tree.on_release(req, checkpointed=False)
+        tree.unlock(req.lock)
+        req.lock = None
+        storage.end_network_transfer(req)
+        held = Req.__new__(Req)  # (a holder: only ``kv``, as a retained window's)
+        # The row's pages are typed by this base when freed (release_kv_cache).
+        held.kv_rotation_base = req.kv_rotation_base
+        held.kv = req.detach_kv()
+        storage.hold_row(held)
+        tree.failed_load_rows()[id(held)] = held
+        return held
+
+    def release_held_kv(self: Scheduler, held: Req) -> None:
+        """Give back a row ``requeue_failed_load`` handed to ``hold_kv``, as a
+        streaming session's release does: its pages, then its row."""
+        kv = held.kv
+        del self.tree_cache.failed_load_rows()[id(held)]
+        self.tree_cache.free_kv_row(
+            kv,
+            [(kv.cache_protected_len, kv.kv_allocated_len)],
+            rotation_base=held.kv_rotation_base,
+        )
+        kv_storage_of(
+            self.req_to_token_pool, self.token_to_kv_pool_allocator
+        ).release_row(held)
 
     def optimistic_release_and_requeue(self: Scheduler, req: Req) -> None:
         """Release KV cache and requeue an optimistic prefill request."""

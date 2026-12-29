@@ -5411,20 +5411,49 @@ class UnifiedRadixCache(BasePrefixCache):
             return []
         return self.mark_failed_linker_loads(reqs, self.linker.finish_loads())
 
-    @staticmethod
-    def mark_failed_linker_loads(reqs: list[Req], failed_rids) -> list[Req]:
+    @property
+    def external_linker_finishes_itself(self) -> bool:
+        return self.linker is not None and self.linker.finishes_itself
+
+    def forget_started_external_loads(self) -> None:
+        """A linker that finishes itself: the batch's forward is launched;
+        nothing waits for its loads here."""
+        self.linker.forget_started_loads()
+
+    def drop_failed_external_loads(self, reqs: list[Req]) -> list[Req]:
+        """A linker that finishes itself: at the batch's result, after its
+        forward completed and before any of its KV is sent, the requests whose
+        load failed, marked as :meth:`finish_external_linker_loads` marks them.
+        No wait: the linker answers from its loads' recorded outcome."""
+        failed_rids = self.linker.failed_loads([req.rid for req in reqs])
+        return self.mark_failed_linker_loads(reqs, failed_rids)
+
+    def mark_failed_linker_loads(self, reqs: list[Req], failed_rids) -> list[Req]:
+        """Mark the requests whose load failed; return the ones aborted. A
+        linker's ``handle_failed_load`` may take a failed request instead (it
+        keeps its schedule and is requeued by the linker)."""
         failed_rids = set(failed_rids)
         failed = [req for req in reqs if req.rid in failed_rids]
         if failed:
             from sglang.srt.managers.req_types import FINISH_ABORT
 
+            handle = (
+                self.linker.cache_linker.handle_failed_load
+                if self.linker is not None
+                else None
+            )
+            aborted = []
             for req in failed:
                 req.skip_radix_cache_insert = True
+                if handle is not None and handle(req):
+                    continue
                 req.request_discard(
                     FINISH_ABORT(
                         "External KV cache load failed", HTTPStatus.SERVICE_UNAVAILABLE
                     )
                 )
+                aborted.append(req)
+            return aborted
         return failed
 
     def _raise_if_storage_workers_died(self) -> None:

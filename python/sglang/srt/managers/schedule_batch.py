@@ -2127,9 +2127,11 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                         several_windows or req.decode_batch_idx >= retain_window
                     ):
                         self.tree_cache.release_swa_prefix_lock(req)
-                elif (
-                    self.forward_mode.is_extend()
-                    and not self.tree_cache.supports_prefix_sharing()
+                elif self.forward_mode.is_extend() and (
+                    not self.tree_cache.supports_prefix_sharing()
+                    # Barred from the tree, its rows are its own as without
+                    # sharing: no checkpoint retires their SWA, so retire it here.
+                    or req.skip_radix_cache_insert
                 ):
                     pre_len = self.prefix_lens[idx]
                     if retirement.prefill_waits_for_result:

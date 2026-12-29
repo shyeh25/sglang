@@ -5437,6 +5437,7 @@ class Scheduler(
                     if self.schedule_planner.needs_consensus_clock
                     else None
                 ),
+                void_retries=self.disagg_void_retries,
             )
         )
 
@@ -5774,6 +5775,12 @@ class Scheduler(
             [req for req in admitted if req is not new_chunked_req],
             self.prefill_launched_reqs,
         )
+        if self.disagg_void_retries:
+            # Admitted (or aborted) retries keep no place: a later requeue (an
+            # optimistic yield) does not inherit it.
+            self.disagg_void_retries = [
+                req for req in self.disagg_void_retries if req in self.waiting_queue
+            ]
         if adder.preempt_list:
             for req in adder.preempt_list:
                 self._add_request_to_queue(req)
@@ -6566,7 +6573,12 @@ class Scheduler(
                 )
 
         if self.enable_unified_cache_external_linker:
-            if batch.pp_linker_load:
+            if self.tree_cache.external_linker_finishes_itself:
+                # Nothing waits for the loads here: the result reads them
+                # (drop_failed_external_loads). A PP verdict batch still runs
+                # the ring, with no failure of its own to merge.
+                self.tree_cache.forget_started_external_loads()
+            elif batch.pp_linker_load:
                 # The PP ring merges every stage's verdict.
                 ret.pp_failed_load_rids = tuple(
                     self.tree_cache.linker.finish_loads(batch.reqs)

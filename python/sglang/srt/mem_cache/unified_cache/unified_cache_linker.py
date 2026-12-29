@@ -229,6 +229,17 @@ class UnifiedCacheLinker(ABC):
     publishes_inserted_kv = False
     supports_peer_hint = False
     supernode_domain: Optional[str] = None
+    # True: the linker reports its loads off the scheduler thread. The
+    # scheduler never calls finish_layer_wise_loading; at a batch's result it
+    # asks load_failed per request instead.
+    finishes_itself = False
+    # Optional failure-only handoff. True keeps the request in its pipeline
+    # schedule while the backend coordinates a miss/recompute on every stage.
+    # The backend must withhold sends and eventually requeue the request.
+    handle_failed_load: Optional[Callable[[Req], bool]] = None
+    # An invalid sampled result may be downstream of another stage's failed
+    # read before its notice arrives. The backend may recover this round too.
+    handle_failed_result: Optional[Callable[[Req], bool]] = None
     # None when the current stream is the only one using the pages.
     forward_stream: Optional[torch.cuda.Stream] = None
 
@@ -375,6 +386,13 @@ class UnifiedCacheLinker(ABC):
     def cancel_queued_load(self, rid: str) -> bool:
         """Cancel a load that has not started yet."""
 
+    def load_failed(self, rid: str) -> bool:
+        """With ``finishes_itself``: at the result of a batch ``rid`` ran in,
+        once its forward completed (so it is past every layer wait), whether a
+        load of ``rid`` failed. A field read, never a wait: a failed load
+        keeps the forward's layer waits until nothing writes its pages."""
+        return False
+
     @abstractmethod
     def offload(
         self, transfers: list[PoolTransfer], session_id: Optional[str] = None
@@ -515,6 +533,9 @@ class UnifiedCacheLinkerWrapper:
         self.inflight_load_index = -1
         # PP loads the backend refused to queue, reported as failed after the forward.
         self.rejected_pp_loads: set[str] = set()
+        # finishes_itself: started loads whose outcome no result has read as a
+        # success yet (a failed one stays until the request is released).
+        self.unverified_load_rids: set[str] = set()
         # Offloads in flight, each holding a lock on its node until it lands.
         self.pending_offloads: list[_PendingOffload] = []
         # PP: ACKs popped from the backend but not yet committed, oldest first.
@@ -1653,6 +1674,60 @@ class UnifiedCacheLinkerWrapper:
         self.inflight_load_index = self.cache_linker.start_layer_wise_loading()
         return self.inflight_load_index
 
+    @property
+    def finishes_itself(self) -> bool:
+        return self.cache_linker.finishes_itself
+
+    def forget_started_loads(self) -> None:
+        """``finishes_itself``: after the batch's forward is launched, what
+        ``finish_loads`` clears there, without waiting for the loads."""
+        rids, self.inflight_load_rids = self.inflight_load_rids, []
+        self.inflight_load_index = -1
+        for rid in rids:
+            self.private_load_indices.pop(rid, None)
+        self.unverified_load_rids.update(rids)
+
+    def failed_loads(self, rids: list[str]) -> list[str]:
+        """``finishes_itself``, at a batch's result after its forward: the rids
+        of ``rids`` whose load failed, identically on every rank (reduced as
+        ``finish_loads`` reduces, only for a batch with a started load). A PP
+        load the backend refused to queue counts as failed, as in
+        ``finish_loads``."""
+        rids = [rid for rid in rids if rid in self.unverified_load_rids]
+        if not rids:
+            return []
+        failed = torch.tensor(
+            [
+                int(
+                    rid in self.rejected_pp_loads
+                    or self.cache_linker.load_failed(rid)
+                )
+                for rid in rids
+            ],
+            dtype=torch.int,
+        )
+        self.cache._all_reduce_attn_groups(failed, torch.distributed.ReduceOp.MAX)
+        out = []
+        for rid, bad in zip(rids, failed.tolist()):
+            self.rejected_pp_loads.discard(rid)
+            if bad:
+                out.append(rid)
+            else:
+                self.unverified_load_rids.discard(rid)
+        if out:
+            if self.metrics is not None:
+                self.metrics.increment_linker_failures("load", len(out))
+            logger.error(
+                (
+                    "External linker load failed for %d request(s): %s"
+                    if self.cache_linker.handle_failed_load is not None
+                    else "External linker load failed; aborting %d request(s): %s"
+                ),
+                len(out),
+                out,
+            )
+        return out
+
     def finish_loads(self, reqs: Optional[Sequence[Req]] = None) -> list[str]:
         """Wait for the loads of the batch that just ran; return the rids whose
         KV did not land, identically on every rank of this stage.
@@ -1722,6 +1797,7 @@ class UnifiedCacheLinkerWrapper:
         self.rejected_pp_loads.clear()
         self.private_load_indices.clear()
         self.inflight_load_index = -1
+        self.unverified_load_rids.clear()
         if self.pp_offload_store is not None:
             for seq in range(self._committed_offload_seq(), self.next_offload_seq):
                 self.pp_offload_store.pop(seq)
@@ -1739,6 +1815,7 @@ class UnifiedCacheLinkerWrapper:
     def release_request(self, request: CacheRequestHandle) -> None:
         rid = request.rid
         self.hit_markers.pop(rid, None)
+        self.unverified_load_rids.discard(rid)
         self._cancel_prefetch(request, reason="released")
         # A queued load targets slots the request owns and is about to free.
         # A started one is finished by finish_loads before anything is freed.

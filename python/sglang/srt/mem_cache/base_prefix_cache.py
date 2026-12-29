@@ -966,6 +966,12 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
         as session-held, including while a request runs on one."""
         return {}
 
+    def failed_load_rows(self) -> dict:
+        """Rows a failed load's requeue detached while a read may still write
+        their pages (``requeue_failed_load``'s ``hold_kv``), by holder id, until
+        ``release_held_kv``. Pool accounting counts them as session rows."""
+        return self.__dict__.setdefault("_failed_load_rows", {})
+
     def supports_prefix_sharing(self) -> bool:
         """Whether a request's prefix stays in the cache for other requests to
         share, including after the request finishes."""

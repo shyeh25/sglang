@@ -220,7 +220,8 @@ class SchedulerPoolStatsObserver:
 
     def _session_kv_rows(self) -> List[ReqKvInfo]:
         records = self.tree_cache.session_records().values()
-        return [kv for kv in records if kv.holds_kv]
+        held = self.tree_cache.failed_load_rows().values()
+        return [kv for kv in (*records, *(h.kv for h in held)) if kv.holds_kv]
 
     def session_held_tokens(self) -> int:
         page_size = self.tree_cache.page_size

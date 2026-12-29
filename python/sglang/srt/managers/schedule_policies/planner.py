@@ -4,7 +4,7 @@ import logging
 import math
 import os
 from functools import partial
-from typing import TYPE_CHECKING, Callable, Iterable, List, Optional, Set
+from typing import TYPE_CHECKING, Callable, Iterable, List, Optional, Sequence, Set
 
 import torch
 
@@ -75,6 +75,16 @@ WAITING_QUEUE_PREFIX_MATCH_MAX = 128
 
 # Bound the walk cost using scheduling passes, which agree across TP ranks.
 WAITING_PREFIX_REFRESH_INTERVAL = 32
+
+
+def _put_void_retries_first(waiting_queue: List[Req], void_retries: Sequence[Req]) -> None:
+    # The retries still waiting go first, in requeue order; the rest keep the
+    # policy's order. A retry that left the queue is skipped.
+    first = {id(r): r for r in void_retries}
+    rest = [r for r in waiting_queue if id(r) not in first]
+    if len(rest) < len(waiting_queue):
+        waiting = {id(r) for r in waiting_queue}
+        waiting_queue[:] = [r for i, r in first.items() if i in waiting] + rest
 
 
 class SchedulePlanner:
@@ -248,10 +258,13 @@ class SchedulePlanner:
         processed_tokens: int = 0,
         bootstrap_queue: Iterable[Req] = (),
         consensus_now: Optional[float] = None,
+        void_retries: Sequence[Req] = (),
     ) -> List[Req]:
         """The waiting requests in the order the policy admits them. Under the
         shortest-prefill-first age caps, `consensus_now` is the attention group's
-        agreed wall clock (see `needs_consensus_clock`)."""
+        agreed wall clock (see `needs_consensus_clock`). Under
+        shortest-prefill-first, void_retries (requests requeued after a failed KV
+        load, in requeue order) go first."""
         waiting_queue = list(waiting)
         if self._tiers is not None:
             self._stamp_queue_clock(waiting_queue, consensus_now)
@@ -311,6 +324,9 @@ class SchedulePlanner:
             self._match_head_window(
                 waiting_queue, ranker, processed_tokens, running_reqs
             )
+
+        if void_retries and isinstance(ranker, ShortestPrefillFirstRanker):
+            _put_void_retries_first(waiting_queue, void_retries)
 
         # A queue match already touched every request while matching.
         if not isinstance(plan, QueueMatch):
