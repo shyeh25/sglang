@@ -150,6 +150,25 @@ logger = logging.getLogger(__name__)
 _EXPERT_SHARD_IDS = {"gate_proj": "w1", "up_proj": "w3", "down_proj": "w2"}
 
 
+@functools.cache
+def _ep_placement() -> dict:
+    """SGLANG_MUSE_EP_PLACEMENT: JSON {"phys_to_log": {layer: [logical expert of each
+    physical slot]}}, a per-layer permutation of the experts (rank r holds slots
+    [r * E / EP, (r + 1) * E / EP)). The router rows are permuted the same way, so it
+    picks physical ids directly and the forward is unchanged."""
+    path = os.environ.get("SGLANG_MUSE_EP_PLACEMENT")
+    if not path:
+        return {}
+    import json
+
+    maps = json.load(open(path))["phys_to_log"]
+    out = {}
+    for layer, phys_to_log in maps.items():
+        assert sorted(phys_to_log) == list(range(len(phys_to_log))), layer
+        out[int(layer)] = torch.tensor(phys_to_log, dtype=torch.long)
+    return out
+
+
 class MuseSpark1xLogitsProcessor(OSSLogitsProcessor):
     """Public logits pipeline with the checkpoint-requested accumulator dtype."""
 
@@ -2436,7 +2455,15 @@ class MuseSparkTextForCausalLM(nn.Module):
         if loaded_weight.shape[0] == self.config.num_local_experts:
             local = loaded_weight.shape[0] // parallel.moe_ep_size
             start = parallel.moe_ep_rank * local
-            loaded_weight = loaded_weight.narrow(0, start, local)
+            from sglang.srt.layers.utils.common import get_layer_id
+
+            phys_to_log = _ep_placement().get(get_layer_id(name))
+            if phys_to_log is None:
+                loaded_weight = loaded_weight.narrow(0, start, local)
+            else:
+                loaded_weight = loaded_weight.index_select(
+                    0, phys_to_log[start : start + local]
+                )
         if parallel.moe_tp_size > 1 and not self.int4_checkpoint:
             loaded_weight = self._shard_expert_intermediate(
                 loaded_weight, name, parallel.moe_tp_rank, parallel.moe_tp_size
@@ -2712,6 +2739,7 @@ class MuseSparkTextForCausalLM(nn.Module):
 
     @torch.no_grad()
     def post_load_weights(self) -> None:
+        self._apply_ep_placement_to_routers()
         for layer in self.model.language_model.layers:
             if isinstance(layer, PPMissingLayer):
                 continue
@@ -2754,6 +2782,30 @@ class MuseSparkTextForCausalLM(nn.Module):
         maybe_prepare_dynamic_guests(
             [e for e in experts if isinstance(e, MuseSpark1xFp4Experts)]
         )
+
+    @torch.no_grad()
+    def _apply_ep_placement_to_routers(self) -> None:
+        """SGLANG_MUSE_EP_PLACEMENT: permute router rows and expert biases like the
+        expert stacks, so the router emits physical expert ids."""
+        placement = _ep_placement()
+        if not placement:
+            return
+        from sglang.srt.layers.utils.common import PPMissingLayer
+
+        assert self.nvfp4_checkpoint, "EP placement needs stacked expert tensors"
+        for layer in self.model.language_model.layers:
+            if isinstance(layer, PPMissingLayer) or not layer.is_moe_layer:
+                continue
+            phys_to_log = placement.get(layer.mlp.layer_idx)
+            if phys_to_log is None:
+                continue
+            gate = layer.mlp.gate
+            idx = phys_to_log.to(gate.weight.device)
+            gate.weight.copy_(gate.weight.index_select(0, idx))
+            gate.e_score_correction_bias.copy_(
+                gate.e_score_correction_bias.index_select(0, idx)
+            )
+        logger.info("EP placement: %d MoE layers permuted", len(placement))
 
 
 def bind_hopper_post_load_hook(model: nn.Module) -> None:
