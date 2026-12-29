@@ -2663,6 +2663,9 @@ class Envs:
     SGLANG_MUSE_SPARK_HOPPER_KERNELS = EnvBool(True)
     # Fuse the unpooler all-gather into the FFN-boundary norm-residual kernel.
     SGLANG_ENABLE_MUSE_SPARK_AG_NORM_FUSION = EnvBool(True)
+    # GB300 (SM103): dense BF16 GEMMs on the pinned shapes run the pinned cuBLASLt
+    # algorithms of unquant.py (bit-identical to cuBLAS); off: cuBLAS picks the algorithm.
+    SGLANG_MUSE_DENSE_PINNED_ALGO = EnvBool(False)
     # Muse Spark on MI355X (gfx950): AgentX fast paths, all on by default. Each
     # variable is the off-switch of one optimization; the paths are shape-gated, so
     # they only engage on the Muse Spark shapes they were measured on.
