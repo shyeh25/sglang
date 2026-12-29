@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import itertools
 import logging
+import os
 from collections.abc import Iterable
 from typing import Optional
 
@@ -44,6 +45,25 @@ from sglang.srt.runtime_context import get_disagg, get_forward, get_mm, get_para
 from sglang.srt.utils import is_cpu
 
 logger = logging.getLogger(__name__)
+
+# MSPARK_TOWERS_WHERE_USED=1: build the vision and audio towers only where media is
+# encoded, which is never a P/D decode server or a prefill stage after the first.
+_TOWERS_WHERE_USED = os.environ.get("MSPARK_TOWERS_WHERE_USED", "0") == "1"
+_TOWER_PREFIXES = (
+    "model.vision_tower.",
+    "model.vision_adapter.",
+    "model.vision_projection.",
+    "model.audio_tower.",
+)
+
+
+def builds_towers() -> bool:
+    if not _TOWERS_WHERE_USED:
+        return True
+    mode = get_disagg().disaggregation_mode
+    return mode == "null" or (
+        mode == "prefill" and get_parallel().pp_group.is_first_rank
+    )
 
 
 def _run_dp_sharded_encode(
@@ -183,6 +203,7 @@ class MuseSparkForConditionalGeneration(MuseSparkTextForCausalLM):
     ) -> None:
         self.encoder_only = get_disagg().encoder_only
         self.language_only = get_disagg().language_only
+        self.skip_towers = self.language_only or not builds_towers()
         if self.encoder_only:
             nn.Module.__init__(self)
             self.config = config.text_config
@@ -204,7 +225,7 @@ class MuseSparkForConditionalGeneration(MuseSparkTextForCausalLM):
                 self.model.language_model.embed_tokens,
                 self.model.language_model.embed_norm,
             )
-        if self.language_only:
+        if self.skip_towers:
             return
         self.use_data_parallel_encoder = get_mm().mm_enable_dp_encoder
         self.model.vision_tower = NaViT(
@@ -475,14 +496,7 @@ class MuseSparkForConditionalGeneration(MuseSparkTextForCausalLM):
                     if not self.encoder_only:
                         yield name, weight
                     continue
-                if self.language_only and name.startswith(
-                    (
-                        "model.vision_tower.",
-                        "model.vision_adapter.",
-                        "model.vision_projection.",
-                        "model.audio_tower.",
-                    )
-                ):
+                if self.skip_towers and name.startswith(_TOWER_PREFIXES):
                     continue
                 if name.startswith(stray_roots) and name not in parameters:
                     root = name.split(".", 2)[0] + "." + name.split(".", 2)[1]
