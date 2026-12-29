@@ -13,6 +13,7 @@ from __future__ import annotations
 import contextlib
 import functools
 import logging
+import os
 from typing import Iterable, List, Optional, Tuple, Union
 
 import torch
@@ -68,6 +69,7 @@ from sglang.srt.layers.dp_attention import (
     dp_gather_replicate,
     dp_scatter,
     get_global_dp_buffer,
+    get_is_extend_in_batch,
     get_local_dp_buffer,
     is_dp_attention_enabled,
 )
@@ -981,6 +983,7 @@ class MuseSpark1xMoE(nn.Module):
         self.experts.use_megamoe = self.use_megamoe or self.local_megamoe
         self.experts.megamoe_warm_at_load = self.local_megamoe
         self.sp_dispatcher = None
+        self.dp_dispatcher = None
         self.sp_gathers, self.sp_buffers = False, None
         self.finalize_ar_workspace = None
         self.unpool_gather_boundary: Optional[FusedPostNormResidualPreNorm] = None
@@ -989,6 +992,11 @@ class MuseSpark1xMoE(nn.Module):
     def set_sp_dispatcher(self, dispatcher) -> None:
         """Bind the model-scoped FlashInfer A2A workspace to this MoE layer."""
         self.sp_dispatcher = dispatcher
+
+    def set_dp_dispatcher(self, dispatcher, nvfp4_dispatch: bool) -> None:
+        """Bind the model-scoped DEP decode all-to-all (attention DP + EP = world)."""
+        self.dp_dispatcher = dispatcher
+        self._dp_nvfp4_dispatch = nvfp4_dispatch
 
     def set_finalize_ar_workspace(self, workspace) -> None:
         """Bind the model-scoped decode finalize/all-reduce workspace."""
@@ -1034,6 +1042,10 @@ class MuseSpark1xMoE(nn.Module):
             and is_dp_attention_enabled()
             and get_parallel().attn_dp_size > 1
         ):
+            # Extend batches (any DP rank prefilling) keep the gather path; the
+            # flag is DP-global, so every rank takes the same branch.
+            if self.dp_dispatcher is not None and not get_is_extend_in_batch():
+                return self._forward_dp_a2a(hidden_states, router_input, forward_batch)
             return self._forward_dp_attention(hidden_states, forward_batch)
         return self._forward_tp(hidden_states, router_input, forward_batch)
 
@@ -1150,6 +1162,90 @@ class MuseSpark1xMoE(nn.Module):
         local_output = get_local_dp_buffer(tp_group)
         dp_scatter(local_output, output, forward_batch)
         return local_output
+
+    def _dp_a2a_quant_config(self) -> dict:
+        if (
+            self._dp_nvfp4_dispatch
+            and self.nvfp4_checkpoint
+            and not getattr(self.experts, "use_marlin", False)
+            and not self.experts.quant_config.use_per_token_activation
+        ):
+            return {"input_global_scale": self.experts.w13_input_scale_quant}
+        return {}
+
+    def _forward_dp_a2a(
+        self,
+        hidden_states: torch.Tensor,
+        router_input: Optional[torch.Tensor],
+        forward_batch: ForwardBatch,
+    ) -> torch.Tensor:
+        """DEP decode/verify: route this rank's own tokens, all-to-all them to the
+        experts' ranks, and run post_expert_proj on the combined own rows only."""
+        num_tokens = hidden_states.shape[0]
+        if num_tokens:
+            # Router input and GEMM as in _forward_experts (same numerics).
+            use_split2 = (
+                self.router_in_fp32
+                and _use_split_bf16_router(num_tokens)
+                and self.gate.weight.dtype == torch.float32
+                and hidden_states.dtype in (torch.bfloat16, torch.float16)
+            )
+            if not use_split2 and router_input is None:
+                router_input = (
+                    hidden_states.float() if self.router_in_fp32 else hidden_states
+                )
+            main_stream = torch.cuda.current_stream()
+            side_stream = self._side_stream()
+            side_stream.wait_stream(main_stream)
+            with torch.cuda.stream(side_stream):
+                router_logits = (
+                    self.gate.forward_split2(hidden_states)
+                    if use_split2
+                    else self.gate(router_input)
+                )
+                routing = self._routing_op()
+                # Padded graph rows route to -1: never dispatched.
+                routing.set_num_valid_tokens(forward_batch.num_token_non_padded)
+                try:
+                    topk_scores, topk_ids = routing(
+                        None, router_logits, self.top_k, True
+                    )[:2]
+                finally:
+                    routing.set_num_valid_tokens(None)
+            expert_input = (
+                hidden_states
+                if self.pre_expert_proj is None
+                else bf16_gemm_dispatch(hidden_states, self.pre_expert_proj.weight, None)
+            )
+            if self.pre_expert_norm is not None:
+                expert_input = self.pre_expert_norm(expert_input)
+            main_stream.wait_stream(side_stream)
+            if not torch.cuda.is_current_stream_capturing():
+                for tensor in (router_logits, topk_scores, topk_ids):
+                    tensor.record_stream(main_stream)
+            if (capturer := get_global_experts_capturer()) is not None:
+                capturer.capture(layer_id=self.layer_idx, topk_indices=topk_ids)
+        else:
+            expert_input = hidden_states.new_zeros((0, self.expert_hidden_size))
+            router_logits = hidden_states.new_zeros(
+                (0, self.num_experts), dtype=torch.float32
+            )
+            topk_scores = hidden_states.new_zeros((0, self.top_k), dtype=torch.float32)
+            topk_ids = hidden_states.new_zeros((0, self.top_k), dtype=torch.int32)
+        dispatcher = self.dp_dispatcher
+        dispatcher.quant_config = self._dp_a2a_quant_config()
+        dispatch_output = dispatcher.dispatch(
+            expert_input, StandardTopKOutput(topk_scores, topk_ids, router_logits)
+        )
+        combine_input = self.experts.forward_dispatched(
+            dispatch_output, self.experts.post_expert_norm
+        )
+        output = dispatcher.combine(combine_input)
+        if self.post_expert_proj is None:
+            return output
+        if num_tokens == 0:
+            return hidden_states.new_zeros((0, self.hidden_size))
+        return bf16_gemm_dispatch(output, self.post_expert_proj.weight, None)
 
     def _forward_experts(
         self,
@@ -1801,6 +1897,7 @@ class MuseSpark1xModel(nn.Module):
                 )
                 for moe_layer in moe_layers:
                     moe_layer.set_sp_dispatcher(self._sp_moe_dispatcher)
+        self._init_dp_moe_dispatcher()
         self.norm = MuseSpark1xRMSNorm(
             config.hidden_size,
             eps=config.rms_norm_eps,
@@ -1847,6 +1944,57 @@ class MuseSpark1xModel(nn.Module):
                     )
                 ),
             )
+
+    def _init_dp_moe_dispatcher(self) -> None:
+        """B1 DEP decode MoE: attention DP + EP over the whole TP group, no PP."""
+        self._dp_moe_dispatcher = None
+        parallel = get_parallel()
+        if not (
+            is_cuda()
+            and is_dp_attention_enabled()
+            and parallel.attn_dp_size > 1
+            and parallel.attn_tp_size == 1
+            and parallel.moe_tp_size == 1
+            and parallel.moe_ep_size == parallel.tp_size
+            and parallel.pp_size == 1
+            and os.environ.get("SGLANG_MUSE_DEP_A2A", "1") == "1"
+        ):
+            return
+        moe_layers = [layer.mlp for layer in self.layers if layer.is_moe_layer]
+        if not moe_layers:
+            return
+        # DEP decode: each rank's own tokens go all-to-all to the expert
+        # owners (TRT-LLM's MNNVL one-sided kernels); extend keeps the gather.
+        from sglang.srt.layers.moe.token_dispatcher.flashinfer import (
+            FlashinferDispatcher,
+        )
+
+        ref = next((m for m in moe_layers if m.nvfp4_checkpoint), moe_layers[0])
+        self._dp_moe_dispatcher = FlashinferDispatcher(
+            group=parallel.tp_group.device_group,
+            router_topk=ref.top_k,
+            num_experts=ref.num_experts,
+            num_local_experts=ref.num_local_experts,
+            hidden_size=ref.expert_hidden_size,
+            moe_runner_config=ref.experts.moe_runner_config,
+        )
+        nvfp4_dispatch = os.environ.get("SGLANG_MUSE_DEP_A2A_FP4", "1") == "1"
+        if nvfp4_dispatch:
+            from sglang.srt.layers.moe.utils import FlashinferA2ADispatchType
+
+            # Per layer: FP4 layers send NVFP4 rows (their own input scale),
+            # BF16 layers 0 / 61 pass no scale and send BF16.
+            self._dp_moe_dispatcher.dispatch_type = FlashinferA2ADispatchType.NVFP4
+        for moe_layer in moe_layers:
+            moe_layer.set_dp_dispatcher(self._dp_moe_dispatcher, nvfp4_dispatch)
+        logger.info(
+            "B1 DEP a2a decode MoE on: %d MoE layers, EP %d, NVFP4 dispatch %s, "
+            "max tokens per rank %d",
+            len(moe_layers),
+            parallel.moe_ep_size,
+            nvfp4_dispatch,
+            self._dp_moe_dispatcher.max_num_tokens,
+        )
 
     def forward(
         self,
