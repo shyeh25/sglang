@@ -251,8 +251,10 @@ def _validate_prefill_complete(server_args: ServerArgs) -> None:
         cfg.disaggregation_decode_enable_radix_cache or cfg.enable_hierarchical_cache
     ):
         unsupported.append("decode radix cache or decode HiCache")
+    hybrid = envs.SGLANG_DISAGG_PREFILL_COMPLETE_HYBRID.get()
     if (
-        cfg.disaggregation_mode == "prefill"
+        not hybrid
+        and cfg.disaggregation_mode == "prefill"
         and cfg.enable_hierarchical_cache
         and (
             cfg.hicache_storage_backend is not None
@@ -260,7 +262,7 @@ def _validate_prefill_complete(server_args: ServerArgs) -> None:
         )
     ):
         unsupported.append("prefill HiCache other than L2 write_back")
-    if envs.SGLANG_DISAGG_STAGING_BUFFER.get():
+    if envs.SGLANG_DISAGG_STAGING_BUFFER.get() and not hybrid:
         unsupported.append("staging buffers")
     if envs.SGLANG_RUST_SERVER.get():
         unsupported.append("the Rust bootstrap registry")

@@ -1984,9 +1984,11 @@ class SchedulerDisaggregationPrefillMixin:
             return False
 
     def _can_send_kv_on_transfer_info(self: Scheduler) -> bool:
-        """PP resolves parked requests on a cross-stage poll, and unified memory
-        may move the rows a held send pins."""
-        return get_parallel().pp_size == 1 and not get_memory().enable_unified_memory
+        """Unified memory may move the rows a held send pins."""
+        # Under PP each stage queues its own layers' held send when decode's
+        # transfer info reaches it; only the bookkeeping waits for PP0's
+        # cross-stage poll (finish_bootstrap_after_send).
+        return not get_memory().enable_unified_memory
 
     def send_kv_on_transfer_info(self: Scheduler, req: Req) -> None:
         """Build a parked request's last send now, on the scheduler thread; the
@@ -2083,6 +2085,13 @@ class SchedulerDisaggregationPrefillMixin:
         request leaves the transfer queue through the retirer.
         """
         for req, poll in zip(parked, polls, strict=True):
+            if req.kv_sent_on_transfer_info:
+                # Its send was queued when the transfer info arrived (eager PP
+                # send): only the bookkeeping is left, and the transfer queue
+                # handles it from here, a failure included.
+                if poll != KVPoll.Bootstrapping:
+                    self.finish_bootstrap_after_send(req)
+                continue
             protected_len = req.kv.cache_protected_len
             if self.handle_pending_bootstrap(req, poll):
                 # The sender carries the wait event of the request's result. If the

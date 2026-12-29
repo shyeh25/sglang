@@ -258,6 +258,27 @@ class SendRecord:
         self.held: Optional[list] = None
 
 
+def deferred_allocation_rejected_states(state_types) -> List[str]:
+    """State pools prefill_complete cannot defer, by wire value.
+
+    DSA is always supported. With SGLANG_DISAGG_PREFILL_COMPLETE_HYBRID, window
+    (SWA, target and DFLASH draft window) and per-request state (DFLASH draft
+    ring, request rows, Mamba) are too: they ride the request's last send and
+    are addressed by the destination indices decode publishes when it allocates.
+    """
+    allowed = {StateType.DSA}
+    if envs.SGLANG_DISAGG_PREFILL_COMPLETE_HYBRID.get():
+        allowed |= {
+            StateType.SWA,
+            StateType.DRAFT_RING,
+            StateType.REQUEST_ROW,
+            StateType.MAMBA,
+        }
+    return sorted(
+        {StateType(s).value for s in state_types} - {s.value for s in allowed}
+    )
+
+
 class CommonKVManager(BaseKVManager):
     # Header Ver -> inclusive (min, max) Transport Ver this transport speaks
     # under it; a transport adds Header Ver 1 (hv1) once it gains an hv1 codec.
@@ -456,9 +477,12 @@ class CommonKVManager(BaseKVManager):
         )
         self.deferred_bootstrap = None
         if self.defer_decode_allocation:
-            if any(state != StateType.DSA for state in args.state_types):
+            rejected = deferred_allocation_rejected_states(args.state_types)
+            if rejected:
                 raise ValueError(
-                    "prefill_complete currently supports full-attention and DSA KV pools only"
+                    "prefill_complete does not support the state pools "
+                    f"{rejected} (SGLANG_DISAGG_PREFILL_COMPLETE_HYBRID=1 adds "
+                    "swa, draft_ring, request_row and mamba)"
                 )
             if disaggregation_mode == DisaggregationMode.PREFILL:
                 self.deferred_bootstrap = DeferredBootstrap(
