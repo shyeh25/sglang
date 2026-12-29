@@ -1397,6 +1397,21 @@ class TokenizedGenerateReqInput(BaseReq, kw_only=True):
     token_ids_logprob_rows: Optional[List[List[int]]] = None
     # Internal: the scheduler overwrites it on receipt; see Req.filler_seed.
     filler_seed: Optional[int] = None
+    # Internal decode DP re-bind (dp_decode_placement): the decode DP rank that
+    # handed the request back as its KV was about to land, and every rank's load
+    # from that rank's last MLP-sync gather.
+    disagg_rebound_from: Optional[int] = None
+    disagg_rebound_loads: Optional[List[int]] = None
+    # Internal decode bind at landing / re-bind (dp_decode_placement): the
+    # endpoint the prefill registered for the room (DP controller or first
+    # rank), the seconds since its BOOTSTRAP, and whether the prefill had
+    # completed when the controller dispatched the request.
+    disagg_bootstrap_by: Optional[str] = None
+    disagg_bootstrap_age_s: Optional[float] = None
+    disagg_landed: bool = False
+    # Internal decode DP placement (dp_decode_placement): the DP controller's
+    # number for this request among those it sent its rank; None when unplaced.
+    dp_dispatch_seq: Optional[int] = None
     # Block-bidirectional attention boundary; -1 = causal.
     bidir_prefix_len: int = -1
     # Internal PP handoff: the absolute prefix boundary PP0 found in the

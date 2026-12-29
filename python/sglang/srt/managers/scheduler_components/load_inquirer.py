@@ -9,6 +9,10 @@ from sglang.srt.disaggregation.mode import (
     DisaggregationMode,
     current_disaggregation_mode,
 )
+from sglang.srt.managers.dp_decode_placement import (
+    bind_at_landing_enabled,
+    placement_enabled,
+)
 from sglang.srt.managers.load_snapshot import (
     DisaggregationMetrics,
     IntakeCounter,
@@ -34,6 +38,14 @@ if TYPE_CHECKING:
 
 
 logger = logging.getLogger(__name__)
+
+# The decode DP placement prices ranks by context tokens and drops its in-flight
+# entries by the last dispatch number received (dp_decode_placement).
+_REPORT_PLACEMENT_LOADS = placement_enabled()
+# Under bind at landing a request reaches its rank before its prefill completes
+# only on its waiting timeout, a failure or an abort; no step reads its KV until
+# that KV lands, so the placement loads leave it out until then.
+_BIND_AT_LANDING = bind_at_landing_enabled()
 
 
 # What an inquirer wired to no receiver reports: nothing.
@@ -61,6 +73,7 @@ class SchedulerLoadInquirer:
     get_total_prefill_uncached_tokens: Callable
     get_total_prefill_busy_us: Callable
     get_decode_moment_totals: Callable
+    get_last_dispatch_seq: Callable
     get_waiting_storage_span: (
         Callable[[CacheRequestHandle], tuple[int, int] | None] | None
     ) = None
@@ -161,6 +174,26 @@ class SchedulerLoadInquirer:
             held = max(chunked_req.prefix_len, chunked_req.kv.kv_allocated_len)
             num_total_tokens += max(0, chunked_req.seqlen - held)
         num_active_tokens = max(0, num_total_tokens - awaiting_kv_tokens)
+        num_context_tokens = num_context_reqs = last_dispatch_seq = None
+        if _REPORT_PLACEMENT_LOADS and mode == DisaggregationMode.DECODE:
+            last_dispatch_seq = self.get_last_dispatch_seq()
+            # Pool usage also counts pages kept after a request finished (an Atrium
+            # decode holds them); no step reads those.
+            step_reqs = list(self.get_running_batch().reqs)
+            for queue in waiting_queues:
+                if queue is decode_prealloc_queue and _BIND_AT_LANDING:
+                    # This tree has no receiver landing flag; without one only a
+                    # request waiting for input counts as landed.
+                    step_reqs.extend(
+                        decode_req.req
+                        for decode_req in queue.items()
+                        if getattr(decode_req.kv_receiver, "landed", False)
+                        or decode_req.waiting_for_input
+                    )
+                else:
+                    step_reqs.extend(queue)
+            num_context_tokens = sum(req.seqlen for req in step_reqs)
+            num_context_reqs = len(step_reqs)
 
         memory = None
         try:
@@ -282,6 +315,9 @@ class SchedulerLoadInquirer:
             num_total_tokens=num_total_tokens,
             num_active_tokens=num_active_tokens,
             num_prealloc_ready_tokens=num_prealloc_ready_tokens,
+            num_context_tokens=num_context_tokens,
+            num_context_reqs=num_context_reqs,
+            last_dispatch_seq=last_dispatch_seq,
             max_total_num_tokens=self.max_total_num_tokens,
             max_running_requests=self.get_max_running_requests(),
             token_usage=round(kv_token_usage, 4),

@@ -568,6 +568,8 @@ class Scheduler(
 
     # Logical-to-physical KV capacity ratio; defaults to 1 before pool init.
     kv_shard_widening: int = 1
+    # DP placement's acknowledgement (LoadSnapshot.last_dispatch_seq).
+    last_dispatch_seq: int = 0
     # Set by maybe_init_rust_server; a watchdog timeout reads it to dump. A
     # class-level default, so it reads as None before __init__ gets that far.
     rust_server: Optional[RustServer] = None
@@ -2691,6 +2693,13 @@ class Scheduler(
             vmm_errors = self._materialize_cuda_vmm_inputs(recv_req)
 
         if (
+            isinstance(recv_req, TokenizedGenerateReqInput)
+            and recv_req.dp_dispatch_seq is not None
+        ):
+            # Received, whether admitted or rejected below (dp_decode_placement).
+            self.last_dispatch_seq = recv_req.dp_dispatch_seq
+
+        if (
             not isinstance(
                 recv_req, (TokenizedGenerateReqInput, BatchTokenizedGenerateReqInput)
             )
@@ -3349,6 +3358,7 @@ class Scheduler(
             ),
             get_total_prefill_busy_us=lambda: self.total_prefill_busy_us,
             get_decode_moment_totals=lambda: self.decode_moment_totals,
+            get_last_dispatch_seq=lambda: self.last_dispatch_seq,
             get_waiting_storage_span=self.tree_cache.waiting_storage_span,
             # The embedded Rust listener counts its generations as it drains
             # them; the receiver counts a TokenizerManager's.

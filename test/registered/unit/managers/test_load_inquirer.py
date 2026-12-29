@@ -75,6 +75,7 @@ class TestSchedulerLoadInquirer(unittest.TestCase):
             get_total_prefill_busy_us=None,
             get_decode_moment_totals=None,
             get_waiting_storage_span=Mock(return_value=storage_span),
+            get_last_dispatch_seq=lambda: 0,
         )
 
     def test_waiting_tokens_are_estimated_when_prefix_matching_is_skipped(self):
