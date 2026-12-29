@@ -1,6 +1,7 @@
-"""Optional Muse Spark MegaMoE adapter for sequence-sharded BF16 prefill.
+"""Optional Muse Spark MegaMoE adapter for prefill.
 
-The caller selects active layernorm SP. Decode continues to use the canonical
+The caller selects active layernorm SP, or a prefill server whose experts all
+live on one rank (a single-rank group). Decode continues to use the canonical
 TRTLLM parameters. DeepGEMM's ``weight_layout="trtllm"`` reads the same
 final weight and scale storage directly. Both kernels apply Muse's
 per-expert norm before the route-weighted sum, using DeepGEMM.
@@ -30,6 +31,11 @@ _TILES_ENV = "DG_MEGA_MOE_TILES"
 # Muse routing on GB300, BLOCK_M 240 beats the heuristic's 192 for BF16
 # prefill-sized shards; smaller heuristic tiles are kept.
 _BF16_PREFILL_TILES = "2,240,40,128,2"
+# ModelOpt puts the calibration amax of the GEMM2 input at the top of the E4M3
+# block-scale range; real prefill text exceeds it by up to 2^3.6. Three bits of
+# headroom keep those tokens unsaturated (the quiet side stays above E4M3 normal).
+_GEMM2_INPUT_HEADROOM = 8.0
+_WARMED_BUFFERS: set = set()
 
 
 def _dimensions(layer):
@@ -202,7 +208,7 @@ def build_nvfp4_megamoe_weights(layer) -> None:
     if bool(torch.all(act_scales == 1)):
         act_scales = None
     else:
-        act_scales = act_scales.contiguous()
+        act_scales = (act_scales / _GEMM2_INPUT_HEADROOM).contiguous()
         s2 = s2 / act_scales
 
     layer.megamoe_l1_alphas = s13
@@ -452,12 +458,55 @@ def _megamoe_tiles(tiles):
 
 
 @torch.no_grad()
+def warm_local_megamoe(layer) -> None:
+    """Load-time setup for a single-rank prefill group: norm gain, the buffer, and
+    one launch per BLOCK_M the heuristic can pick, so no step allocates or JITs."""
+    import deep_gemm
+
+    prepare_megamoe_norm(layer, layer.post_expert_norm)
+    group, capacity = _get_ep_group(), _token_capacity()
+    device = layer.gate_up_proj.device
+    buf = _get_symm_buffer(layer, group, capacity, device)
+    if id(buf) in _WARMED_BUFFERS:
+        return
+    _WARMED_BUFFERS.add(id(buf))
+    experts, hidden, _ = _dimensions(layer)
+    first_n = {}
+    for n in range(1, capacity + 1):
+        block_m = deep_gemm.get_block_m_for_mega_moe(
+            num_ranks=group.size(),
+            num_experts=experts,
+            num_max_tokens_per_rank=capacity,
+            num_tokens=n,
+            num_topk=layer.top_k,
+            mma_type=layer._megamoe_mma_type,
+        )
+        first_n.setdefault(block_m, n)
+    gen = torch.Generator(device=device).manual_seed(0)
+    for n in sorted(first_n.values()):
+        x = torch.randn(n, hidden, device=device, dtype=torch.bfloat16, generator=gen)
+        ids = torch.arange(n * layer.top_k, device=device, dtype=torch.int32)
+        ids = (ids % experts).view(n, layer.top_k)
+        scores = torch.full(ids.shape, 1.0 / layer.top_k, device=device)
+        forward_megamoe(layer, x, scores, ids, layer.post_expert_norm)
+    torch.cuda.synchronize(device)
+    logger.info(
+        "Muse prefill MegaMoE: single-rank buffer %.2f GiB, BLOCK_M %s warmed; "
+        "weights alias TRT-LLM (extra metadata %.3f MiB per layer)",
+        buf.buffer.nbytes / (1 << 30),
+        sorted(first_n),
+        layer.megamoe_weight_bytes / (1 << 20),
+    )
+
+
+@torch.no_grad()
 def forward_megamoe(layer, hidden_states, topk_scores, topk_ids, post_expert_norm):
     """Dispatch sequence shards, run both GEMMs, normalize experts, then combine.
 
     Inputs and return value are BF16 sequence shards. Every EP rank calls even
     with zero local tokens. This does not select a backend or all-reduce output;
-    the caller must invoke it only for active layernorm-SP prefill.
+    the caller invokes it for active layernorm-SP prefill, or for every expert
+    call of a prefill server on a single-rank group.
     """
     import deep_gemm
 

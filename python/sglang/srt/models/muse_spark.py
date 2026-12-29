@@ -903,6 +903,31 @@ class MuseSpark1xMoE(nn.Module):
         )
         self.nvfp4_checkpoint = nvfp4_checkpoint
         self.use_megamoe = getattr(parallel, "enable_megamoe_for_layernorm_sp", False)
+        # Prefill (or non-disaggregated) server with every expert on this rank: all
+        # local expert calls run MegaMoE on a single-rank group over the TRT-LLM
+        # weight bytes (no second copy). Decode servers keep the TRT-LLM MoE.
+        from sglang.srt.runtime_context import get_disagg as _get_disagg
+
+        self.local_megamoe = (
+            nvfp4_checkpoint
+            and not self.use_megamoe
+            and envs.SGLANG_ENABLE_MUSE_SPARK_PREFILL_MEGAMOE.get()
+            and _get_disagg().disaggregation_mode != "decode"
+        )
+        if self.local_megamoe:
+            from sglang.srt.runtime_context import max_prefill_buffer_tokens
+
+            capacity = envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.get()
+            if self.tp_size != 1 or self.ep_size != 1:
+                raise ValueError(
+                    "SGLANG_ENABLE_MUSE_SPARK_PREFILL_MEGAMOE needs prefill TP 1 and EP 1."
+                )
+            if max_prefill_buffer_tokens() > capacity:
+                raise ValueError(
+                    f"Prefill MegaMoE capacity {capacity} is below the largest prefill "
+                    f"batch {max_prefill_buffer_tokens()}; raise "
+                    "SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK."
+                )
         if int4_checkpoint:
             from sglang.srt.layers.muse_spark.muse_spark_int4_moe import (
                 MuseSpark1xInt4Experts,
@@ -943,7 +968,8 @@ class MuseSpark1xMoE(nn.Module):
             )
         self.experts.layer_idx = layer_idx
         self.experts.post_expert_norm = post_expert_norm
-        self.experts.use_megamoe = self.use_megamoe
+        self.experts.use_megamoe = self.use_megamoe or self.local_megamoe
+        self.experts.megamoe_warm_at_load = self.local_megamoe
         self.sp_dispatcher = None
         self.sp_gathers, self.sp_buffers = False, None
         self.finalize_ar_workspace = None
@@ -1132,6 +1158,7 @@ class MuseSpark1xMoE(nn.Module):
             and hidden_states.shape[0] <= 128
             and not sp_active
             and not getattr(self.experts, "use_marlin", False)
+            and not self.local_megamoe
         )
         prepared_input = None
         use_side_stream = not _is_cpu and torch.cuda.is_available()
@@ -1339,6 +1366,18 @@ class MuseSpark1xMoE(nn.Module):
         ar_workspace=None,
         pre_normed: bool = False,
     ) -> torch.Tensor:
+        if self.local_megamoe:
+            from sglang.srt.layers.muse_spark.muse_spark_megamoe import forward_megamoe
+
+            if self.pre_expert_norm is not None and not pre_normed:
+                expert_input = self.pre_expert_norm(expert_input)
+            return forward_megamoe(
+                self.experts,
+                expert_input,
+                topk_scores,
+                topk_ids,
+                self.experts.post_expert_norm,
+            )
         if self.nvfp4_checkpoint:
             output = self.experts(
                 expert_input,

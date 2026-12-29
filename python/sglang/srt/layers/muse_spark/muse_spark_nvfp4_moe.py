@@ -310,6 +310,12 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
             )
 
             bind_megamoe_shared_weights(layer, "nvfp4xnvfp4")
+        if getattr(layer, "megamoe_warm_at_load", False):
+            from sglang.srt.layers.muse_spark.muse_spark_megamoe import (
+                warm_local_megamoe,
+            )
+
+            warm_local_megamoe(layer)
 
 
 __all__ = [
