@@ -2786,6 +2786,18 @@ class ElasticDrainClearReq(BaseReq, kw_only=True):
     """Tell the DPC to route to the retiring slots again: the shrink is off."""
 
 
+class DecodeBootstrapEndpointsReq(BaseReq, kw_only=True):
+    """Decode rank to DP controller under bind at landing (dp_decode_placement):
+    one prefill DP rank's stage endpoints, as the rank resolved them."""
+
+    bootstrap_addr: str
+    prefill_dp_rank: int
+    endpoints: List[Tuple[str, int]]
+    fan_in: int
+    dp_size: int
+    follow_bootstrap_room: bool
+
+
 class ScaleElasticEPReqInput(BaseReq, kw_only=True):
     """Request to scale EP by changing the effective EP size (dp_attention mode)."""
 

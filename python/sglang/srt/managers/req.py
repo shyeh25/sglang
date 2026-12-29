@@ -752,6 +752,9 @@ class Req(ReqDllmMixin):
 
         self.routed_dp_rank: Optional[int] = routed_dp_rank
         self.disagg_prefill_dp_rank: Optional[int] = disagg_prefill_dp_rank
+        # Decode bind at landing (dp_decode_placement): (the DP controller endpoint
+        # that bootstrapped its room, seconds since, whether its prefill completed).
+        self.disagg_bootstrap: Optional[Tuple[str, float, bool]] = None
         # Orchestrator KV hints, forwarded to the HiCache storage backends.
         self.kv_hints: Optional[KvHintsEnvelope] = kv_hints
 

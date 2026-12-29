@@ -182,8 +182,8 @@ class SchedulerLoadInquirer:
             step_reqs = list(self.get_running_batch().reqs)
             for queue in waiting_queues:
                 if queue is decode_prealloc_queue and _BIND_AT_LANDING:
-                    # This tree has no receiver landing flag; without one only a
-                    # request waiting for input counts as landed.
+                    # Receivers outside CommonKVReceiver (fake) carry no landing
+                    # flag; for them only a request waiting for input counts as landed.
                     step_reqs.extend(
                         decode_req.req
                         for decode_req in queue.items()

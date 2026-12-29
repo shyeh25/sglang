@@ -526,6 +526,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
     corrector_on_wire: bool = False
 
     _defer_publish: bool = False
+    # dp_decode_placement.DecodeLanding when the controller binds at landing.
+    landing = None
 
     # Destinations published, and those starting past a cached prefix
     # (decode_prefix_len > 0) with their prefix tokens: /server_info reports
@@ -1300,6 +1302,13 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             bootstrap_addr=_bootstrap_addr(req),
             bootstrap_room=req.bootstrap_room,
         )
+        if self.landing is not None and req.disagg_bootstrap is not None:
+            if not is_rebootstrap:
+                # The DP controller bootstrapped the room (bind at landing).
+                endpoint, age_s, landed = req.disagg_bootstrap
+                kv_receiver.bootstrapped_by = (endpoint, age_s)
+                kv_receiver.landed = landed
+            req.disagg_bootstrap = None
 
         decode_req = DecodeRequest(
             req=req, kv_receiver=kv_receiver, is_rebootstrap=is_rebootstrap
@@ -1501,6 +1510,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
     def _init_receiver(self, decode_req: DecodeRequest, prefill_dp_rank: int) -> None:
         decode_req.awaiting_prefill_dp_rank = False
         decode_req.kv_receiver.init(prefill_dp_rank)
+        if self.landing is not None:
+            self.landing.publish(decode_req.kv_receiver, prefill_dp_rank)
         if (
             get_disagg().disaggregation_decode_allocation_policy == "prefill_complete"
             and decode_req.kv_receiver.conclude_state != KVPoll.Failed

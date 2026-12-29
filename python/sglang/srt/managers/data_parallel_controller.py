@@ -37,12 +37,20 @@ from sglang.srt.elastic_ep.topology import (
 )
 from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import compute_dp_attention_world_info
+from sglang.srt.managers.dp_decode_placement import (
+    LandingBinder,
+    decode_placement_from_env,
+    landing_placement_from_env,
+    rank_input_enabled,
+    rebind_endpoint,
+)
 from sglang.srt.managers.io_struct import (
     AbortReq,
     ActiveRanksOutput,
     BatchTokenizedEmbeddingReqInput,
     BatchTokenizedGenerateReqInput,
     BlockReqInput,
+    DecodeBootstrapEndpointsReq,
     ElasticDrainClearReq,
     ElasticScaleUpdateReq,
     ProfileReq,
@@ -87,6 +95,7 @@ from sglang.srt.utils.network import (
     NetworkAddress,
     bind_port,
     get_zmq_socket,
+    get_local_ip_auto,
     get_zmq_socket_on_host,
 )
 from sglang.srt.utils.process import kill_itself_when_parent_died
@@ -165,6 +174,10 @@ class DPBudget:
 class DataParallelController:
     """A controller that dispatches requests to multiple data parallel workers."""
 
+    # Decode bind at landing (dp_decode_placement); a class default so stub
+    # controllers built via __new__ dispatch natively.
+    landing: LandingBinder | None = None
+
     def __init__(
         self,
         server_args: ServerArgs,
@@ -234,6 +247,50 @@ class DataParallelController:
         )
 
         self.dp_budget = DPBudget(get_parallel().num_dp_ranks)
+        # Decode, opt-in: place by step work with an in-flight ledger (dp_decode_placement).
+        self.decode_placement = decode_placement_from_env(
+            get_parallel().num_dp_ranks,
+            get_parallel().load_balance_method,
+            get_disagg().disaggregation_mode,
+        )
+        # Decode DP bind at landing: decode ranks push prefill endpoints to
+        # port_base + 2.
+        self.recv_rebound = None
+        if (
+            self.decode_placement is not None
+            and rank_input_enabled()
+            and get_parallel().node_rank == 0
+        ):
+            self.recv_rebound = get_zmq_socket(
+                self.context,
+                zmq.PULL,
+                rebind_endpoint(port_args.tokenizer_ipc_name),
+                True,
+            )
+        # Bind at landing: the controller is decode requests' bootstrap endpoint.
+        self.landing = None
+        self.recv_from_prefill = None
+        self._prefill_sockets: dict[str, zmq.Socket] = {}
+        if (
+            self.recv_rebound is not None
+            and landing_placement_from_env(
+                get_disagg().disaggregation_decode_allocation_policy,
+                get_parallel().pp_size,
+                get_parallel().attn_tp_size,
+                get_disagg().disaggregation_transfer_backend,
+            )
+        ):
+            host = get_local_ip_auto()
+            port, self.recv_from_prefill = get_zmq_socket_on_host(
+                self.context, zmq.PULL, host=host
+            )
+            # Mooncake status messages carry no tag (CommonKVManager default).
+            self.landing = LandingBinder(
+                (host, port),
+                envs.SGLANG_DISAGGREGATION_WAITING_TIMEOUT.get(),
+                reserve=get_disagg().num_reserved_decode_tokens,
+            )
+            logger.info("[DPC] decode bind at landing: bootstrap endpoint %s:%d", host, port)
         self.load_snapshot_reader = create_load_snapshot_reader(
             port_args,
             caller="DataParallelController",
@@ -411,7 +468,11 @@ class DataParallelController:
         if now - self._last_refresh_time < 0.02:
             return
         self._last_refresh_time = now
-        self.dp_budget.update_budget(self.load_snapshot_reader.read_all())
+        loads = self.load_snapshot_reader.read_all()
+        if self.decode_placement is not None:
+            self.decode_placement.update_budget(loads)
+        else:
+            self.dp_budget.update_budget(loads)
 
     def dispatching_with_trace(self, req: Req, refresh_load_budget: bool = True):
         is_health_check = is_health_check_generate_req(req)
@@ -469,7 +530,7 @@ class DataParallelController:
                 (ProfileReq, self.send_to_all_workers),
                 # A scheduler ignores an abort for a rid it has not received yet,
                 # so every DP rank gets the abort on the socket its requests use.
-                (AbortReq, self.send_to_all_workers),
+                (AbortReq, self.abort_request),
                 (ActiveRanksOutput, self.update_active_ranks),
                 (ElasticScaleUpdateReq, self._dispatch_elastic_scale_update),
                 (ElasticDrainClearReq, lambda _: self._draining_slots.clear()),
@@ -939,21 +1000,26 @@ class DataParallelController:
         logger.debug(f"Choose worker {slot} for health check")
         sock_send(self.workers[slot], req)
 
+    def _external_dp_rank(self, req: Req) -> int | None:
+        """The DP rank the request names, if any, checked to take requests."""
+        rank = req.routed_dp_rank
+        if rank is not None and (
+            rank < 0
+            or rank >= len(self.workers)
+            or rank not in self._active_workers
+            or rank in self._draining_slots
+            or self.workers[rank] is None
+        ):
+            raise DPRoutingUnavailable(f"DP rank {rank} is not active.")
+        return rank
+
     def maybe_external_dp_rank_routing(self, req: Req):
-        if req.routed_dp_rank is not None:
-            rank = req.routed_dp_rank
-            if (
-                rank < 0
-                or rank >= len(self.workers)
-                or rank not in self._active_workers
-                or rank in self._draining_slots
-                or self.workers[rank] is None
-            ):
-                raise DPRoutingUnavailable(f"DP rank {rank} is not active.")
-            logger.debug(f"Direct routing to DP rank {rank}")
-            sock_send(self.workers[rank], req)
-            return True
-        return False
+        rank = self._external_dp_rank(req)
+        if rank is None:
+            return False
+        logger.debug(f"Direct routing to DP rank {rank}")
+        sock_send(self.workers[rank], req)
+        return True
 
     def round_robin_scheduler(self, req: Req):
         if self.maybe_external_dp_rank_routing(req):
@@ -989,16 +1055,132 @@ class DataParallelController:
         sock_send(self.workers[self._redirect_if_draining(target_worker)], req)
 
     def total_tokens_scheduler(self, req: Req):
-        if self.maybe_external_dp_rank_routing(req):
-            return
         # input_embeds requests carry input_ids=None.
         estimated_tokens = (
             len(req.input_ids) if req.input_ids is not None else len(req.input_embeds)
         )
+        if self.landing is not None and isinstance(req, TokenizedGenerateReqInput):
+            # Bind at landing: the decode places it, whatever rank the frontend named;
+            # at arrival only until a rank has told the prefill's endpoints.
+            if not self._bootstrap_at_controller(req):
+                self.landing.counts["arrival"] += 1
+                self._send_placed(req, estimated_tokens)
+            return
+        if self.decode_placement is not None:
+            target_worker = self._external_dp_rank(req)
+            if target_worker is not None:
+                self.decode_placement.record(target_worker, estimated_tokens)
+            else:
+                routable = self._routable_workers()
+                if not routable:
+                    raise DPRoutingUnavailable(
+                        "No active DP workers are available for routing."
+                    )
+                target_worker = self.decode_placement.dispatch(
+                    routable, estimated_tokens
+                )
+            self._send_numbered(target_worker, req)
+            return
+        if self.maybe_external_dp_rank_routing(req):
+            return
         target_worker = self.dp_budget.dispatch(
             LoadBalanceMethod.TOTAL_TOKENS, estimated_tokens=estimated_tokens
         )
         sock_send(self.workers[self._redirect_if_draining(target_worker)], req)
+
+    def _send_placed(self, req: TokenizedGenerateReqInput, new_tokens: int) -> int:
+        """Send a decode request to the rank ``step_pick`` chooses on the current loads."""
+        routable = self._routable_workers()
+        if not routable:
+            raise DPRoutingUnavailable("No active DP workers are available for routing.")
+        self.refresh_load_budget()
+        target = self.decode_placement.place_at_landing(routable, new_tokens)
+        self._send_numbered(target, req)
+        return target
+
+    def _send_numbered(self, rank: int, req: TokenizedGenerateReqInput) -> None:
+        """Send a request the decode placement just recorded for ``rank``, stamped
+        with its number there; the rank's snapshots report the last one received."""
+        req.dp_dispatch_seq = self.decode_placement.dispatched[rank]
+        sock_send(self.workers[rank], req)
+
+    def _bootstrap_at_controller(self, req: TokenizedGenerateReqInput) -> bool:
+        """Hold a decode request and send its room's BOOTSTRAP naming this
+        controller; False when no rank has told its prefill's endpoints yet."""
+        target = self.landing.hold(req)
+        if target is None:
+            return False
+        endpoints, fan_in = target
+        host, port = self.landing.endpoint
+        msg = [
+            b"BOOTSTRAP",
+            str(req.bootstrap_room).encode("ascii"),
+            host.encode("ascii"),
+            str(port).encode("ascii"),
+            str(fan_in).encode("ascii"),
+        ]
+        for ip, rank_port in endpoints:
+            endpoint = NetworkAddress(ip, rank_port).to_tcp()
+            sock = self._prefill_sockets.get(endpoint)
+            if sock is None:
+                sock = self._prefill_sockets[endpoint] = get_zmq_socket(
+                    self.context, zmq.PUSH, endpoint, False
+                )
+            sock.send_multipart(msg)
+        return True
+
+    def _dispatch_released(
+        self, req: TokenizedGenerateReqInput, target: int | None = None
+    ) -> int | None:
+        """Place a request the controller held, now that its prefill completed
+        (or it failed, timed out or was aborted), or send it to ``target`` the
+        binder recorded it for. The rank takes the room's endpoint over at the
+        prefill (REBIND), which then messages it directly."""
+        # dispatching_with_trace unwrapped the stats after the arrival dispatch.
+        stats = req.time_stats
+        req.time_stats = wrap_as_pickle(stats)
+        try:
+            if target is None:
+                target = self._send_placed(
+                    req, len(req.input_ids) if req.input_ids is not None else len(req.input_embeds)
+                )
+            else:
+                self._send_numbered(target, req)
+        except DPRoutingUnavailable as exc:
+            logger.warning("[DPC] %s (held rid=%s)", exc, req.rid)
+            self._abort_undispatchable(req, str(exc))
+            return None
+        req.time_stats = stats
+        if req.routed_dp_rank is not None and req.routed_dp_rank != target:
+            self.landing.counts["moved"] += 1
+        return target
+
+    def poll_prefill_messages(self) -> None:
+        """Bind at landing: prefill messages to the controller's bootstrap endpoint."""
+        while True:
+            try:
+                frames = self.recv_from_prefill.recv_multipart(flags=zmq.NOBLOCK)
+            except zmq.ZMQError:
+                break
+            req = self.landing.on_message(frames)
+            if req is not None:
+                self._dispatch_released(req)
+        for req in self.landing.expired():
+            self._dispatch_released(req)
+        if self.landing.landed:
+            # Bind when a rank has room: on every pass while landed requests wait.
+            self.refresh_load_budget()
+            for req, target in self.landing.drain(
+                self.decode_placement, self._routable_workers()
+            ):
+                self._dispatch_released(req, target)
+
+    def abort_request(self, abort: AbortReq) -> None:
+        if self.landing is not None:
+            # A held request goes to a rank first; the abort follows it there.
+            for req in self.landing.take(abort):
+                self._dispatch_released(req)
+        self.send_to_all_workers(abort)
 
     def _redirect_if_draining(self, slot: int) -> int:
         """Move a pick from the full worker set off a draining slot, round-robin."""
@@ -1048,6 +1230,21 @@ class DataParallelController:
                     # Per-request, e.g. a retired-slot pin; other errors still raise.
                     logger.warning("[DPC] %s (%s)", exc, type(recv_req).__name__)
                     self._abort_undispatchable(recv_req, str(exc))
+            while self.recv_rebound is not None:
+                try:
+                    rebound_req = sock_recv(self.recv_rebound, flags=zmq.NOBLOCK)
+                except zmq.ZMQError:
+                    break
+                if isinstance(rebound_req, DecodeBootstrapEndpointsReq):
+                    if self.landing is not None:
+                        self.landing.learn(rebound_req)
+                    continue
+                logger.warning(
+                    "[DPC] dropping %s on the decode rank input",
+                    type(rebound_req).__name__,
+                )
+            if self.landing is not None:
+                self.poll_prefill_messages()
 
 
 def run_scheduler_process_with_init_pipe(run_scheduler_process_func: Callable, pipe):

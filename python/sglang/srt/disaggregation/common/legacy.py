@@ -28,6 +28,8 @@ logger = logging.getLogger(__name__)
 ABORT_TAG = b"ABORT"
 ABORT_ACK_TAG = b"ABORT_ACK"
 BOOTSTRAP_TAG = b"BOOTSTRAP"
+# Decode DP bind at landing: a rank takes over the controller's room endpoint.
+REBIND_TAG = b"REBIND"
 CHUNK_READY_TAG = b"CHUNK_READY"
 STAGING_REQ_TAG = b"STAGING_REQ"
 STAGING_RSP_TAG = b"STAGING_RSP"

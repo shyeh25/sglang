@@ -106,6 +106,27 @@ class DeferredBootstrap:
             state.endpoints = state.endpoints + [endpoint]
             return self._notification(state, [endpoint])
 
+    def rebind(
+        self, room: int, old: Endpoint, new: Endpoint, *, landed: bool, fan_in: int = 1
+    ) -> BootstrapNotification:
+        """Decode moved the room from the endpoint ``old`` registered to ``new``
+        (DP controller bind at landing), ahead of its TransferInfo.
+        ``landed``: ``new`` already holds the readiness ``old`` was sent."""
+        with self.lock:
+            state = self._room(room)
+            if state.concluded:
+                if old in state.next_endpoints and new not in state.next_endpoints:
+                    # The room's next request (see register).
+                    state.next_endpoints = [new if e == old else e for e in state.next_endpoints]
+                    return None
+            elif old in state.endpoints and new not in state.endpoints:
+                state.endpoints = [new if e == old else e for e in state.endpoints]
+                if landed and old in state.ready_notified:
+                    state.ready_notified = state.ready_notified + [new]
+                return self._notification(state, [new])
+        # ``old`` holds no registration here (it expired): register ``new`` natively.
+        return self.register(room, new, fan_in=fan_in)
+
     def complete(self, room: int, owner: object) -> BootstrapNotification:
         with self.lock:
             state = self.rooms.get(room)

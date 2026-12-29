@@ -49,7 +49,11 @@ from sglang.srt.disaggregation.common.header import (
     has_wire_header,
     peek_msg_type,
 )
-from sglang.srt.disaggregation.common.legacy import ABORT_TAG, BOOTSTRAP_TAG
+from sglang.srt.disaggregation.common.legacy import (
+    ABORT_TAG,
+    BOOTSTRAP_TAG,
+    REBIND_TAG,
+)
 from sglang.srt.disaggregation.common.messages import (
     AbortAck,
     AbortNotification,
@@ -1231,14 +1235,26 @@ class CommonKVManager(BaseKVManager):
             return False
         if has_wire_header(msg[0]):
             return self._handle_versioned_bootstrap_message(msg)
-        if msg[0] not in (BOOTSTRAP_TAG, ABORT_TAG):
+        if msg[0] not in (BOOTSTRAP_TAG, ABORT_TAG, REBIND_TAG):
             return False
         try:
             room = int(msg[1])
             endpoint = (msg[2].decode("ascii"), int(msg[3]))
             fan_in = int(msg[4]) if msg[0] == BOOTSTRAP_TAG and len(msg) > 4 else 1
+            if msg[0] == REBIND_TAG:
+                old, fan_in = (msg[4].decode("ascii"), int(msg[5])), int(msg[7])
         except (IndexError, ValueError, UnicodeDecodeError):
             logger.warning("Dropping malformed bootstrap control message")
+            return True
+        if msg[0] == REBIND_TAG:
+            # DP controller bind at landing: the decode rank takes over the
+            # endpoint the controller registered (legacy frames only).
+            self._notify_bootstrap(
+                room,
+                self.deferred_bootstrap.rebind(
+                    room, old, endpoint, landed=msg[6] == b"1", fan_in=fan_in
+                ),
+            )
             return True
         if msg[0] == BOOTSTRAP_TAG:
             self.note_peer_wire_version(endpoint[0], endpoint[1], LEGACY_WIRE)
@@ -3304,6 +3320,12 @@ class CommonKVReceiver(BaseKVReceiver):
     prefill_info: Optional[PrefillServerInfo] = None
     _prefill_wait_start: Optional[float] = None
     _owns_bootstrap_room: bool = True
+    # Set before init when the DP controller bound the request at landing
+    # (dp_decode_placement): the prefill already reported it complete.
+    landed: bool = False
+    # (host:port, seconds ago) of the endpoint the prefill registered for this
+    # room: the DP controller under bind at landing.
+    bootstrapped_by: Optional[Tuple[str, float]] = None
 
     _ctx = zmq.Context()
     _ctx.set(zmq.MAX_SOCKETS, envs.SGLANG_DISAGGREGATION_ZMQ_MAX_SOCKETS.get())
@@ -3405,26 +3427,58 @@ class CommonKVReceiver(BaseKVReceiver):
         self._setup_bootstrap_infos()
         if self.conclude_state == KVPoll.Failed:
             return
-        if policy == "early":
+        if self.bootstrapped_by is not None:
+            # Take the room's endpoint over at each prefill rank, ahead of the
+            # TransferInfo on the same socket; every later prefill message for
+            # the room comes here.
+            self._send_rebind()
+        if policy == "early" or self.landed:
+            # A landed request's prefill already completed: no BOOTSTRAP, send
+            # the TransferInfo.
             self.kv_mgr.update_status(self.bootstrap_room, KVPoll.WaitingForInput)
             return
+        if self.bootstrapped_by is not None:
+            # The DP controller sent the BOOTSTRAP; the prefill wait runs from then.
+            self._prefill_wait_start = time.time() - self.bootstrapped_by[1]
+            return
         self._prefill_wait_start = time.time()
+        self._send_to_prefill_ranks(
+            self.encode_to_prefill(
+                Bootstrap(
+                    room=self.bootstrap_room,
+                    host=self.kv_mgr.local_ip,
+                    port=self.kv_mgr.rank_port,
+                    required_dst_info_num=self.required_dst_info_num,
+                )
+            )
+        )
+
+    def _send_to_prefill_ranks(self, msg: List[bytes]) -> None:
+        """A control message to every prefill rank of the room, on the socket
+        its TransferInfo uses."""
         try:
             for info in self.bootstrap_infos:
                 sock, lock = self._connect_to_bootstrap_server(info)
                 with lock:
-                    sock.send_multipart(
-                        self.encode_to_prefill(
-                            Bootstrap(
-                                room=self.bootstrap_room,
-                                host=self.kv_mgr.local_ip,
-                                port=self.kv_mgr.rank_port,
-                                required_dst_info_num=self.required_dst_info_num,
-                            )
-                        )
-                    )
+                    sock.send_multipart(msg)
         except zmq.ZMQError:
             self.abort()
+
+    def _send_rebind(self) -> None:
+        # Legacy frames: the prefill parses REBIND only on its legacy path.
+        host, port = self.bootstrapped_by[0].rsplit(":", 1)
+        self._send_to_prefill_ranks(
+            [
+                REBIND_TAG,
+                str(self.bootstrap_room).encode("ascii"),
+                self.kv_mgr.local_ip.encode("ascii"),
+                str(self.kv_mgr.rank_port).encode("ascii"),
+                host.encode("ascii"),
+                port.encode("ascii"),
+                b"1" if self.landed else b"0",
+                str(self.required_dst_info_num).encode("ascii"),
+            ]
+        )
 
     def poll(self) -> KVPoll:
         with self._lifecycle_lock:

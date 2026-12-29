@@ -160,6 +160,11 @@ from sglang.srt.lora.lora_overlap_loader import LoRAOverlapLoader
 from sglang.srt.managers.decode_rows import DecodeRows
 from sglang.srt.managers.deferred_output import ResponseCompletion
 from sglang.srt.managers.disagg_service import maybe_create_ascend_config_store
+from sglang.srt.managers.dp_decode_placement import (
+    connect_rebind_send,
+    decode_landing_from_env,
+    rank_input_enabled,
+)
 from sglang.srt.managers.hisparse_coordinator import HiSparseCoordinator
 from sglang.srt.managers.io_struct import (
     AbortReq,
@@ -988,6 +993,11 @@ class Scheduler(
 
         self.load_snapshot_writer = None
         self.recv_from_tokenizer = None
+        # Decode DP bind at landing: the io rank tells the DP controller each
+        # prefill's endpoints (connected for any role, as a role switch keeps the sockets).
+        self.rebind_send = None
+        if is_rank_zero and rank_input_enabled():
+            self.rebind_send = connect_rebind_send(port_args.tokenizer_ipc_name)
 
         if not is_rank_zero:
             return
@@ -1947,6 +1957,9 @@ class Scheduler(
                 draft_kv_ring=draft_kv_ring,
                 corrector_context=corrector_context,
                 corrector_on_wire=corrector_on_wire,
+            )
+            self.disagg_decode_prealloc_queue.landing = decode_landing_from_env(
+                send=self.rebind_send
             )
 
         elif self.disaggregation_mode == DisaggregationMode.PREFILL:
@@ -3933,6 +3946,12 @@ class Scheduler(
                 filler_seed=recv_req.filler_seed,
             )
             req.tokenizer = self.tokenizer
+            if recv_req.disagg_bootstrap_by is not None:
+                req.disagg_bootstrap = (
+                    recv_req.disagg_bootstrap_by,
+                    recv_req.disagg_bootstrap_age_s,
+                    recv_req.disagg_landed,
+                )
 
             if radix_native_session:
                 req.session_generation = self.tree_cache.ensure_session_generation(
