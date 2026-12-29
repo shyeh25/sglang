@@ -118,6 +118,11 @@ from sglang.srt.model_executor.forward_context import (
     get_attn_backend,
     get_token_to_kv_pool,
 )
+from sglang.srt.model_executor.cuda_graph_config import (
+    Backend,
+    Phase,
+    check_cuda_graph_backend,
+)
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
     eager_on_graph,
@@ -641,10 +646,15 @@ class MuseSpark1xAttention(nn.Module):
             and self.attn.k_scale is None
             and self.attn.v_scale is None
             and forward_batch.dcp_kv_mask is None
-            # Prefill excluded: the fused store segfaults at breakable prefill replay.
+            # Prefill only when no prefill graph is captured: the fused store
+            # segfaults at breakable prefill replay.
             and (
                 forward_batch.forward_mode.is_decode()
                 or forward_batch.forward_mode.is_target_verify()
+                or (
+                    forward_batch.forward_mode.is_extend()
+                    and check_cuda_graph_backend(Phase.PREFILL, Backend.DISABLED)
+                )
             )
             and not is_cp_active(forward_batch)
         ):

@@ -132,6 +132,131 @@ def _qk_rms_norm_fwd_kernel(
     tl.store(K_OUT + k_dst[:, None] + cols[None, :], x, mask=mask & is_k[:, None])
 
 
+@triton.jit
+def _qk_norm_store_rows(
+    QKV,
+    POS,
+    COS_SIN,
+    OUT,
+    CACHE,
+    CACHE_LOC,
+    start,
+    n_rows,
+    stride_qkv,
+    eps,
+    COL0: tl.constexpr,
+    NH: tl.constexpr,
+    D: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    DO_NORM: tl.constexpr,
+    HAS_ROPE: tl.constexpr,
+    WRITE_OUT: tl.constexpr,
+    OUT_FP8: tl.constexpr,
+    WRITE_CACHE: tl.constexpr,
+    FP8_MAX: tl.constexpr,
+):
+    # BLOCK_M (token, head) rows of one kind (Q, K or V) starting at column COL0.
+    rows = start + tl.arange(0, BLOCK_M)
+    row_mask = rows < n_rows
+    cols = tl.arange(0, D)
+    mask = row_mask[:, None]
+    token = rows // NH
+    head = rows % NH
+    src = token.to(tl.int64) * stride_qkv + COL0 + head * D
+    x = tl.load(QKV + src[:, None] + cols[None, :], mask=mask, other=0.0).to(
+        tl.float32
+    )
+    if DO_NORM:
+        rstd = tl.rsqrt(tl.sum(x * x, axis=1) / D + eps)
+        x = x * rstd[:, None]
+        if HAS_ROPE:
+            # Same order as _qk_rms_norm_fwd_kernel: bf16 round, then rope on pairs.
+            x = x.to(QKV.dtype.element_ty).to(tl.float32)
+            x0, x1 = tl.split(tl.reshape(x, (BLOCK_M, D // 2, 2)))
+            pos = tl.load(POS + token, mask=row_mask, other=0).to(tl.int64)
+            half = tl.arange(0, D // 2)
+            cos = tl.load(
+                COS_SIN + pos[:, None] * D + half[None, :], mask=mask, other=1.0
+            )
+            sin = tl.load(
+                COS_SIN + pos[:, None] * D + D // 2 + half[None, :],
+                mask=mask,
+                other=0.0,
+            )
+            x = tl.reshape(
+                tl.join(x0 * cos - x1 * sin, x0 * sin + x1 * cos), (BLOCK_M, D)
+            )
+        x = x.to(QKV.dtype.element_ty).to(tl.float32)
+    if WRITE_CACHE or OUT_FP8:
+        xs = tl.minimum(tl.maximum(x, -FP8_MAX), FP8_MAX)
+    if WRITE_OUT:
+        out = xs if OUT_FP8 else x
+        dst = rows.to(tl.int64)[:, None] * D + cols[None, :]
+        tl.store(OUT + dst, out, mask=mask)
+    if WRITE_CACHE:
+        loc = tl.load(CACHE_LOC + token, mask=row_mask, other=0).to(tl.int64)
+        dst = loc * (NH * D) + head * D
+        # Slot zero is reserved for CUDA-graph padding.
+        tl.store(
+            CACHE + dst[:, None] + cols[None, :], xs, mask=mask & (loc != 0)[:, None]
+        )
+
+
+@triton.jit
+def _qk_norm_fp8_store_kernel(
+    QKV,
+    Q_OUT,  # [T, NUM_Q_HEADS * D] FP8
+    K_OUT,  # [T, NUM_KV_HEADS * D] bf16
+    POS,
+    COS_SIN,
+    K_CACHE,  # [N, NUM_KV_HEADS * D] FP8 slot rows
+    V_CACHE,
+    CACHE_LOC,
+    eps,
+    stride_qkv,
+    T,
+    NUM_Q_HEADS: tl.constexpr,
+    NUM_KV_HEADS: tl.constexpr,
+    D: tl.constexpr,
+    BM_Q: tl.constexpr,
+    BM_KV: tl.constexpr,
+    HAS_ROPE: tl.constexpr,
+    USE_PDL: tl.constexpr = False,
+    FP8_MAX: tl.constexpr = FP8_E4M3_MAX,
+):
+    # _qk_rms_norm_fwd_kernel's FP8 slot-row store with programs split by kind:
+    # each program issues only its own stores, and V rows skip the norm.
+    if USE_PDL:
+        tl.extra.cuda.gdc_wait()
+        tl.extra.cuda.gdc_launch_dependents()
+    pid = tl.program_id(0)
+    n_q = tl.cdiv(T * NUM_Q_HEADS, BM_Q)
+    n_kv = tl.cdiv(T * NUM_KV_HEADS, BM_KV)
+    if pid < n_q:
+        _qk_norm_store_rows(
+            QKV, POS, COS_SIN, Q_OUT, Q_OUT, CACHE_LOC, pid * BM_Q,
+            T * NUM_Q_HEADS, stride_qkv, eps, 0, NUM_Q_HEADS, D, BM_Q,
+            True, HAS_ROPE, True, True, False, FP8_MAX,
+        )  # fmt: skip
+    elif pid < n_q + n_kv:
+        _qk_norm_store_rows(
+            QKV, POS, COS_SIN, K_OUT, K_CACHE, CACHE_LOC, (pid - n_q) * BM_KV,
+            T * NUM_KV_HEADS, stride_qkv, eps, NUM_Q_HEADS * D, NUM_KV_HEADS, D,
+            BM_KV, True, HAS_ROPE, True, False, True, FP8_MAX,
+        )  # fmt: skip
+    else:
+        _qk_norm_store_rows(
+            QKV, POS, COS_SIN, K_OUT, V_CACHE, CACHE_LOC, (pid - n_q - n_kv) * BM_KV,
+            T * NUM_KV_HEADS, stride_qkv, eps, (NUM_Q_HEADS + NUM_KV_HEADS) * D,
+            NUM_KV_HEADS, D, BM_KV, False, False, False, False, True, FP8_MAX,
+        )  # fmt: skip
+
+
+# Prefill-sized FP8 slot-row stores take the per-kind kernel (GB300, T 8192:
+# 77 vs 158 us with rope, 47 vs 131 us without); decode sizes keep the original.
+_FP8_STORE_MIN_TOKENS = 1024
+
+
 def _triton_config(n_rows: int) -> tuple[int, int]:
     """``(block_m, num_warps)``, swept on B300 (bf16, head_dim 64).
 
@@ -380,6 +505,40 @@ class FusedQKNorm(BaseFusedOp):
             assert k_cache.is_contiguous() and v_cache.is_contiguous()
             cache_loc = cache_loc.contiguous()
             page = k_cache.shape[2] if k_cache.dim() == 4 else 1
+            if (
+                fp8_kv
+                and page == 1
+                and tokens >= _FP8_STORE_MIN_TOKENS
+                and d & (d - 1) == 0
+            ):
+                # (BM_Q, BM_KV, num_warps) swept on GB300 at T 8192; 4 warps keep the
+                # row reduction, and so the bits, of the original kernel.
+                bm_q, bm_kv, warps = (32, 32, 4) if has_rope else (64, 64, 4)
+                grid = triton.cdiv(
+                    tokens * self._num_q_heads, bm_q
+                ) + 2 * triton.cdiv(tokens * self._num_kv_heads, bm_kv)
+                _qk_norm_fp8_store_kernel[(grid,)](
+                    qkv,
+                    q_out,
+                    k_out,
+                    positions if has_rope else qkv,
+                    cos_sin_cache if has_rope else qkv,
+                    k_cache,
+                    v_cache,
+                    cache_loc,
+                    self._eps,
+                    qkv.stride(0),
+                    tokens,
+                    self._num_q_heads,
+                    self._num_kv_heads,
+                    d,
+                    bm_q,
+                    bm_kv,
+                    HAS_ROPE=has_rope,
+                    num_warps=warps,
+                    **pdl,
+                )
+                return q_out, k_out
         _qk_rms_norm_fwd_kernel[(triton.cdiv(n_rows, block_m),)](
             qkv,
             q_out,
