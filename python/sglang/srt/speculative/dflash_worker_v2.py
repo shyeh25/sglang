@@ -1240,6 +1240,10 @@ class DFlashWorkerV2(BaseSpecWorker):
             self.draft_model_runner.attn_backend.set_draft_kv_ring(self.draft_kv_ring)
         if is_draft_window_pool(self.draft_model_runner.token_to_kv_pool):
             check_draft_window_backend(self.draft_model_runner.attn_backend)
+            # The aux graphs hold no sliding-window locations, so a draft kept in
+            # the target's window pages appends eagerly (no aux graph, no side stream).
+            self._use_aux_graph = False
+            self._aux_overlap = False
         self._need_mamba_verify_commit = mambaish_config(
             self.model_runner.model_config
         ) is not None and hasattr(
