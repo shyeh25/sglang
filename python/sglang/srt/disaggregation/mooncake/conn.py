@@ -105,6 +105,7 @@ from sglang.srt.disaggregation.mooncake.wire.legacy import (
 from sglang.srt.disaggregation.pp_consensus_store import PPConsensusStore
 from sglang.srt.disaggregation.transport.base import Copy, Status
 from sglang.srt.disaggregation.utils import (
+    align_window_destinations,
     align_window_tails,
     build_dsa_tail_transfer_blocks,
     build_transfer_entry_pairs,
@@ -2709,8 +2710,13 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     ):
         rc = 0
         state_types = getattr(self.kv_args, "state_types", [])
-        prefill_state_indices = align_window_tails(
-            self.kv_args, prefill_state_indices, req.dst_state_indices
+        prefill_state_indices, dst_state_indices = (
+            align_window_tails(
+                self.kv_args, prefill_state_indices, req.dst_state_indices
+            ),
+            align_window_destinations(
+                self.kv_args, prefill_state_indices, req.dst_state_indices
+            ),
         )
         for i, st in enumerate(state_types):
             indices = (
@@ -2767,9 +2773,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 dst_item_lens, dst_dim_per_tensor = [], []
                 dst_state_layer_ids = []
                 dst_keys = ()
-            dst_indices = (
-                req.dst_state_indices[i] if i < len(req.dst_state_indices) else []
-            )
+            dst_indices = dst_state_indices[i] if i < len(dst_state_indices) else []
 
             if st == StateType.MAMBA:
                 if (not src_dim_per_tensor or not dst_dim_per_tensor) and list(

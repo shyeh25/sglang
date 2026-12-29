@@ -591,24 +591,40 @@ def check_stage_state_wires(
             )
 
 
-def align_window_tails(kv_args: KVArgs, prefill_state_indices, dst_state_indices):
-    """Cut each sub-pool window entry to its decode's newest pages: both end at
-    the last token, so a longer prefill tail has its extra pages in front."""
+def _newest_window_pages(kv_args: KVArgs, state_indices, peer_state_indices):
+    """``state_indices`` with each window entry longer than its peer's cut to
+    its newest pages; the input itself when none is."""
     from sglang.srt.disaggregation.base.conn import StateType
 
-    sub_pools = getattr(kv_args, "state_sub_pools", None) or []
-    state_types = getattr(kv_args, "state_types", None) or []
-    aligned = list(prefill_state_indices)
-    for i, (state_type, sub_pool) in enumerate(zip(state_types, sub_pools)):
-        if sub_pool is None or state_type != StateType.SWA:
+    cut = None
+    for i, state_type in enumerate(getattr(kv_args, "state_types", None) or ()):
+        if state_type not in (StateType.SWA, StateType.BLOCK_SCALE_SWA):
             continue
-        if i >= len(aligned) or i >= len(dst_state_indices):
+        if i >= len(state_indices) or i >= len(peer_state_indices):
             continue
-        src, dst = aligned[i], dst_state_indices[i]
-        if src is None or dst is None or len(src) <= len(dst):
+        pages, peer = state_indices[i], peer_state_indices[i]
+        if pages is None or peer is None or len(pages) <= len(peer):
             continue
-        aligned[i] = src[len(src) - len(dst) :]
-    return aligned
+        if cut is None:
+            cut = list(state_indices)
+        cut[i] = pages[len(pages) - len(peer) :]
+    return state_indices if cut is None else cut
+
+
+def align_window_tails(kv_args: KVArgs, prefill_state_indices, dst_state_indices):
+    """The prefill's lists, each window entry (its pages, or their block scales)
+    paired with the decode's by token position. Both lists of an entry end at
+    the request's last token, so a longer prefill list keeps its newest pages."""
+    return _newest_window_pages(kv_args, prefill_state_indices, dst_state_indices)
+
+
+def align_window_destinations(
+    kv_args: KVArgs, prefill_state_indices, dst_state_indices
+):
+    """The decode's lists, paired as in `align_window_tails`: a prefill that
+    holds fewer window rows (it resumed from the readers' window) fills the
+    decode's newest slots."""
+    return _newest_window_pages(kv_args, dst_state_indices, prefill_state_indices)
 
 
 def state_indices_per_entry(
@@ -2118,9 +2134,22 @@ def setup_state_kv_args(
         # A PP stage without the draft keeps empty slots and sends nothing for them.
         append_state_component(kv_args, StateType.DRAFT_RING, [], [], [])
         append_state_component(kv_args, StateType.REQUEST_ROW, [], [], [])
+    # A window entry without a sub-pool (a static pool's, the draft window on its
+    # pages) carries the static window's tail.
+    from sglang.srt.mem_cache.base_swa_memory_pool import BaseSWAKVPool
+
+    static_tail = (window_tails or {}).get(BaseSWAKVPool.WINDOW_SUB_POOL)
     kv_args.state_window_tails = [
-        (window_tails or {}).get(sub_pool) if sub_pool is not None else None
-        for sub_pool in kv_args.state_sub_pools
+        (
+            (window_tails or {}).get(sub_pool)
+            if sub_pool is not None
+            else (
+                static_tail
+                if state_type in (StateType.SWA, StateType.BLOCK_SCALE_SWA)
+                else None
+            )
+        )
+        for state_type, sub_pool in zip(kv_args.state_types, kv_args.state_sub_pools)
     ]
     # MLA token KV beside recurrent state.
     kv_args.is_hybrid_mla_backend = (
