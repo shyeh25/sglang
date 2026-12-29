@@ -14,6 +14,7 @@ Sliding window and attention sink features are supported.
 
 import contextlib
 import logging
+import os
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional
 
@@ -73,6 +74,43 @@ from sglang.srt.speculative.ragged_verify import build_ragged_target_verify_geom
 from sglang.srt.utils import is_flashinfer_available, print_info_once
 
 logger = logging.getLogger(__name__)
+
+# ---- w24/fmha: Muse full-attention verify decode via skdec (CuTe DSL stream-K kernel), behind SGLANG_MUSE_SKDEC=1.
+# The package lives outside the sglang tree (mounted at SGLANG_MUSE_SKDEC_PATH, default /w24skdec). One runner per
+# device: it owns the split-K workspace (2 x CTAs x 64 x 64 fp32 + m/l) and the per-(request, KV head) counters,
+# shared by all layers (layers run in stream order). Not eligible -> the trtllm-gen path below, unchanged.
+_SKDEC_RUNNERS: dict = {}
+
+
+def _get_skdec_runner(device, max_batch: int, num_kv_heads: int = 4):
+    import sys
+
+    key = (str(device), num_kv_heads)
+    if key in _SKDEC_RUNNERS:
+        return _SKDEC_RUNNERS[key]
+    path = os.environ.get("SGLANG_MUSE_SKDEC_PATH", "/w24skdec")
+    if path not in sys.path:
+        sys.path.insert(0, path)
+    from skdec.api import SkDecodeRunner
+
+    kw = {}
+    for item in os.environ.get("SGLANG_MUSE_SKDEC_KW", "").split(","):
+        if item.strip():
+            k_, v_ = item.split("=")
+            kw[k_.strip()] = int(v_)
+    ctas = int(os.environ.get("SGLANG_MUSE_SKDEC_CTAS", "0")) or None
+    runner = SkDecodeRunner(
+        torch.device(device),
+        num_ctas=ctas,
+        num_kv_heads=num_kv_heads,
+        max_batch=max(512, max_batch),
+        **kw,
+    )
+    _SKDEC_RUNNERS[key] = runner
+    logger.info(
+        f"w24 skdec: Muse full-attention verify decode via skdec (CTAs {runner.G}, KV heads {num_kv_heads}, kw {kw}, path {path})"
+    )
+    return runner
 
 if is_flashinfer_available():
     import flashinfer
@@ -479,6 +517,16 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                     f"power-of-2 page size. Use --page-size 64 instead."
                 )
 
+        self._skdec_runner = None
+        self._skdec_skips: set = set()
+        self._skdec_used = False
+        if os.environ.get("SGLANG_MUSE_SKDEC", "0") == "1" and not self.is_xqa_impl:
+            # One runner per KV-head count: 4 at TP4, all 16 on an attention-DP rank.
+            self._skdec_runner = _get_skdec_runner(
+                self.device,
+                model_runner.max_running_requests + 1,
+                config.get_num_kv_heads(get_parallel().attn_tp_size),
+            )
         # Owned here, and sized for the widest decode batch, so FlashInfer does
         # not allocate and zero a fresh counter buffer per attention layer,
         # in a captured decode graph or in a prefill pass.
@@ -1830,6 +1878,65 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             mask=mask,
         )
 
+    def _skdec_skip(self, reason: str):
+        if reason not in self._skdec_skips:
+            self._skdec_skips.add(reason)
+            logger.info(f"w24 skdec: not eligible ({reason}); using trtllm-gen")
+        return None
+
+    def _skdec_verify(
+        self, query, kv_cache, block_tables, seq_lens, bmm1_scale, bmm2_scale,
+        window_left, sinks, q_len_per_req, kv_cache_sf, out, out_dtype,
+    ):
+        """w24/fmha: full-attention FP8 verify (q_len 8, 8 q heads per KV head, D 64, page 128) via skdec; None
+        if not eligible. The kernel applies the same in-window causal mask as trtllm-gen's q_len_per_req path."""
+        if window_left >= 0 or q_len_per_req != 8:
+            return None
+        if sinks is not None or kv_cache_sf is not None:
+            return self._skdec_skip("sinks / kv scale factors")
+        if not isinstance(bmm1_scale, (float, int)) or not isinstance(bmm2_scale, (float, int)):
+            return self._skdec_skip("tensor bmm scales")
+        if envs.SGLANG_SKIP_SOFTMAX_DECODE_THRESHOLD_SCALE_FACTOR.get():
+            return self._skdec_skip("skip-softmax threshold set")
+        if not isinstance(kv_cache, (tuple, list)) or len(kv_cache) != 2:
+            return self._skdec_skip("kv_cache not a (k, v) pair")
+        k_cache, v_cache = kv_cache
+        r = self._skdec_runner
+        B = seq_lens.shape[0]
+        hkv = r.HKV
+        if (
+            query.dtype != torch.float8_e4m3fn
+            or k_cache.dtype != torch.float8_e4m3fn
+            or v_cache.dtype != torch.float8_e4m3fn
+            or tuple(query.shape) != (B * 8, 8 * hkv, 64)
+            or not query.is_contiguous()
+            or tuple(k_cache.shape[1:]) != (hkv, 128, 64)
+            or tuple(v_cache.shape) != tuple(k_cache.shape)
+            or k_cache.stride(-1) != 1
+            or k_cache.stride() != v_cache.stride()
+            or seq_lens.dtype != torch.int32
+            or block_tables.dtype != torch.int32
+            or block_tables.stride(-1) != 1
+            or B > r.max_batch
+            or out_dtype != torch.bfloat16
+        ):
+            return self._skdec_skip(
+                f"shape/dtype q {tuple(query.shape)} {query.dtype} k {tuple(k_cache.shape)} "
+                f"{k_cache.dtype} stride {k_cache.stride()} sl {seq_lens.dtype} bt {block_tables.dtype} "
+                f"B {B} out {out_dtype}"
+            )
+        if out is None:
+            out = torch.empty((B * 8, 8 * hkv, 64), dtype=torch.bfloat16, device=query.device)
+        elif out.dtype != torch.bfloat16 or not out.is_contiguous() or out.numel() != B * 8 * 8 * hkv * 64:
+            return self._skdec_skip("out buffer layout")
+        if not self._skdec_used:
+            self._skdec_used = True
+            logger.info(
+                f"w24 skdec: active (B {B}, k stride {k_cache.stride()}, bmm1 {float(bmm1_scale):.6g}, "
+                f"bmm2 {float(bmm2_scale):.6g})"
+            )
+        return r.run(query, k_cache, v_cache, block_tables, seq_lens, out, float(bmm1_scale), float(bmm2_scale))
+
     def _run_fixed_q_len_decode(
         self,
         query: torch.Tensor,
@@ -1854,6 +1961,14 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             if out_dtype is not None
             else (out.dtype if out is not None else self.q_data_type)
         )
+
+        if self._skdec_runner is not None:
+            o = self._skdec_verify(
+                query, kv_cache, block_tables, seq_lens, bmm1_scale, bmm2_scale,
+                window_left, sinks, q_len_per_req, kv_cache_sf, out, resolved_out_dtype,
+            )
+            if o is not None:
+                return o
 
         def run_group(group_query, group_block_tables, group_seq_lens, group_out=None):
             kwargs = {}
