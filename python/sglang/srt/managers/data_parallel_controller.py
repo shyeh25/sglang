@@ -1214,9 +1214,13 @@ class DataParallelController:
             # Wake to feed the watchdog even when requests stop arriving.
             poll_timeout_ms = max(1, min(poll_timeout_ms, int(watchdog_timeout * 500)))
 
+        # Bind at landing reads the prefill and decode-rank inputs, the waiting-timeout
+        # clock and the bind-when-room passes on every pass, with or without tokenizer
+        # traffic: those passes spin as they did before the idle poll (#55238).
+        spin = self.landing is not None or self.recv_rebound is not None
         while True:
             self.soft_watchdog.feed()
-            if not poller.poll(poll_timeout_ms):
+            if not spin and not poller.poll(poll_timeout_ms):
                 continue
             while True:
                 self.soft_watchdog.feed()
