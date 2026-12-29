@@ -2655,6 +2655,41 @@ class SchedulerDisaggregationPrefillMixin:
         req.time_stats.set_prefill_transfer_queue_entry_time()
         return True
 
+    def begin_eager_recompute(self: Scheduler, req: Req, *, new_room=None):
+        """Revoke the failed room and open the fresh room's sender; the caller
+        requeues at once. Transport workers own the old room's drain and hold
+        none of this request's pages, row or slot.
+
+        Stage zero chooses one native room and relays it to every stage.
+        """
+        old = req.disagg_kv_sender
+        kv_mgr = old.kv_mgr
+        kv_mgr.quarantine_eager_recompute_sender(old, req)
+        if new_room is None:
+            import uuid
+
+            new_room = uuid.uuid4().int & ((1 << 63) - 1)
+            while new_room == req.bootstrap_room:
+                new_room = uuid.uuid4().int & ((1 << 63) - 1)
+            kv_mgr.request_eager_recompute(req.bootstrap_room, new_room)
+        # Open the fresh room before this stage's DRAINED lets decode publish to it.
+        kv_mgr.install_eager_recompute_sender(
+            req.bootstrap_room,
+            new_room,
+            type(old)(
+                kv_mgr,
+                old.bootstrap_server_url,
+                new_room,
+                req_has_disagg_prefill_dp_rank=True,
+            ),
+        )
+        kv_mgr.revoke_eager_recompute(req.bootstrap_room, new_room)
+        return new_room
+
+    def eager_recompute_ready(self: Scheduler, req: Req, old_room, new_room):
+        """A local published proof; this never polls a socket or waits."""
+        return req.disagg_kv_sender.kv_mgr.eager_recompute_bound(old_room, new_room)
+
     def _force_eager_recompute_miss(self: Scheduler, req: Req) -> None:
         """Cap this retry's native admission match until its first fresh chunk.
 

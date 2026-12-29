@@ -243,6 +243,9 @@ class PrefillRankInfo:
 class DeferredAbortAckState(msgspec.Struct):
     generation: int
     prefill_ranks: Set[int]
+    # The writers' prefill and the node failures seen when this room connected.
+    bootstrap_addr: str = ""
+    failures_seen: int = 0
 
 
 class SendRecord:
@@ -536,6 +539,10 @@ class CommonKVManager(BaseKVManager):
             # reuse.
             self._deferred_abort_ack_tracker: Dict[int, DeferredAbortAckState] = {}
             self._deferred_abort_generation = 0
+            # Prefill address -> node-failure count at its last death. A writer
+            # that died after its room connected writes nothing more.
+            self._node_failure_count = 0
+            self._writer_deaths: Dict[str, int] = {}
             # Heartbeat interval should be at least 2 seconds
             self.heartbeat_interval = max(
                 envs.SGLANG_DISAGGREGATION_HEARTBEAT_INTERVAL.get(), 2.0
@@ -1239,6 +1246,10 @@ class CommonKVManager(BaseKVManager):
                 room, self.deferred_bootstrap.register(room, endpoint, fan_in=fan_in)
             )
             return True
+        if msg[-1] == b"EAGER_RECOMPUTE":
+            # Only the legacy ABORT branch reaches here. Recovery extends its
+            # parsed endpoint frame without changing healthy BOOTSTRAP work.
+            return self._handle_eager_recompute_control(msg)
         self._fail_bootstrap_room(room)
         return False
 
@@ -1576,13 +1587,28 @@ class CommonKVManager(BaseKVManager):
             prefill_rank,
         )
 
-    def register_deferred_abort_room(self, bootstrap_room: int) -> int:
+    def _apply_eager_prefill_status(self, **kwargs) -> None:
+        """Installed only after the first failed generation is received."""
+        if kwargs["bootstrap_room"] in self._eager_recompute_receives:
+            return
+        CommonKVManager.apply_prefill_status(self, **kwargs)
+
+    def _handle_eager_recompute_control(self, msg: List[bytes]) -> bool:
+        """A transport with eager recompute (Mooncake) overrides this."""
+        logger.error("Eager recompute control received by a transport without it")
+        return True
+
+    def register_deferred_abort_room(
+        self, bootstrap_room: int, bootstrap_addr: str = "", failures_seen: int = 0
+    ) -> int:
         """Arm a new generation for a held room and return its wire id."""
         self._deferred_abort_generation += 1
         generation = self._deferred_abort_generation
         self._deferred_abort_ack_tracker[bootstrap_room] = DeferredAbortAckState(
             generation=generation,
             prefill_ranks=set(),
+            bootstrap_addr=bootstrap_addr,
+            failures_seen=failures_seen,
         )
         return generation
 
@@ -1607,10 +1633,15 @@ class CommonKVManager(BaseKVManager):
         self.note_abort_ack(ack.room, ack.prefill_rank, ack.generation)
 
     def is_abort_release_safe(self, bootstrap_room: int, required_acks: int) -> bool:
-        """True once every prefill rank that could still write these pages has acked."""
+        """True once every prefill rank that could still write these pages has
+        acked, or their prefill died after this room connected (writer death is
+        its drain proof)."""
         state = self._deferred_abort_ack_tracker.get(bootstrap_room)
-        acks = state.prefill_ranks if state is not None else ()
-        return len(acks) >= required_acks
+        if state is None:
+            return required_acks <= 0
+        if self._writer_deaths.get(state.bootstrap_addr, 0) > state.failures_seen:
+            return True
+        return len(state.prefill_ranks) >= required_acks
 
     def clear_deferred_abort_state(self, bootstrap_room: int) -> None:
         self._deferred_abort_ack_tracker.pop(bootstrap_room, None)
@@ -2762,6 +2793,8 @@ class CommonKVManager(BaseKVManager):
 
     def _handle_node_failure(self, failed_bootstrap_addr: str):
         """Handle failure of a prefill node."""
+        self._node_failure_count += 1
+        self._writer_deaths[failed_bootstrap_addr] = self._node_failure_count
         with self.connection_lock:
             keys_to_remove = [
                 k
@@ -3111,6 +3144,18 @@ class CommonKVSender(BaseKVSender):
             self.trace_ctx.trace_req_finish()
         return status
 
+    def _poll_eager_revoked(self, *unused) -> KVPoll:
+        return (
+            KVPoll.Bootstrapping
+            if self._eager_recompute_request.pending_bootstrap
+            else KVPoll.Transferring
+        )
+
+    def _clear_eager_revoked(self) -> None:
+        # Worker retirement retains a permanent native Failed tombstone.
+        # Native clear() would remove it and let delayed metadata reopen it.
+        return
+
     def _concluded_room_in_worker_cleanup(self) -> bool:
         """An abort after the worker's Success caches Failed, yet releasing the
         room must still wait for the worker's room-keyed cleanup, as the Success
@@ -3285,6 +3330,7 @@ class CommonKVReceiver(BaseKVReceiver):
         self._prefill_wait_start: Optional[float] = None
         self.abort_notified: bool = False
         self._abort_generation: Optional[int] = None
+        self._failures_seen = mgr._node_failure_count
         self._connection_pool_entries: Dict[str, List[Dict]] = {}
         self._owns_bootstrap_room = not (
             mgr.defer_decode_allocation and bootstrap_room in mgr.request_status
@@ -3392,6 +3438,11 @@ class CommonKVReceiver(BaseKVReceiver):
             self.conclude_state = status
         elif status == KVPoll.Bootstrapping and self._prefill_wait_start is not None:
             if time.time() - self._prefill_wait_start >= self.kv_mgr.waiting_timeout:
+                if getattr(self.kv_mgr, "_eager_recompute_enabled", False):
+                    self._eager_recompute_deadline = (
+                        "Timed out waiting for prefill completion"
+                    )
+                    return KVPoll.Bootstrapping
                 self.abort()
                 self.kv_mgr.record_failure(
                     self.bootstrap_room, "Timed out waiting for prefill completion"
@@ -3407,6 +3458,66 @@ class CommonKVReceiver(BaseKVReceiver):
             if timeout is not None:
                 return timeout
         return status
+
+    def eager_recompute_pending(self):
+        record = getattr(self.kv_mgr, "_eager_recompute_receives", {}).get(
+            self.bootstrap_room
+        )
+        return record if record is not None and not record.get("finished") else None
+
+    def begin_eager_recompute(self) -> None:
+        """Request-local quarantine; only append work on the scheduler thread."""
+        record = self.eager_recompute_pending()
+        if record is None or record.get("begun"):
+            return
+        record["begun"] = True
+        record["receiver"] = self
+        record["prefill_dp_rank"] = self.prefill_dp_rank
+        record["required_ranks"] = self.required_prefill_response_num
+        # Only this failed instance changes polling. No healthy receiver pays
+        # an extra method call, deadline test, or synchronization.
+        self._poll = self._poll_eager_recompute
+        self.kv_mgr.submit_eager_recompute_work(
+            self.kv_mgr._eager_begin_receive, record
+        )
+
+    def _poll_eager_recompute(self) -> KVPoll:
+        return (
+            KVPoll.Transferring if self.init_time is not None else KVPoll.Bootstrapping
+        )
+
+    def eager_recompute_drained(self) -> bool:
+        record = self.eager_recompute_pending()
+        return record is not None and record.get("ready", False)
+
+    def prepare_eager_recompute_receiver(self):
+        record = self.eager_recompute_pending()
+        if record is None or not record.get("ready") or record.get("error"):
+            return None
+        if not record.get("prepare_requested"):
+            record["prepare_requested"] = True
+            self.kv_mgr.submit_eager_recompute_work(
+                self.kv_mgr._eager_prepare_receiver, record
+            )
+        return record.get("new_receiver")
+
+    def finish_eager_recompute(self):
+        record = self.eager_recompute_pending()
+        if record is None or not record.get("ready"):
+            raise RuntimeError("old generation has no all-writer drain proof")
+        # Keep the old room's tombstone forever; its physical destination may
+        # belong to the fresh receiver as soon as the caller publishes it.
+        self._owns_bootstrap_room = False
+        record["finished"] = True
+        self.kv_mgr.submit_eager_recompute_work(
+            self.kv_mgr._eager_retire_receiver, self
+        )
+        return record
+
+    def confirm_eager_recompute_bound(self, old_room: int) -> None:
+        self.kv_mgr.submit_eager_recompute_work(
+            self.kv_mgr._eager_confirm_bound, self, old_room
+        )
 
     def _setup_bootstrap_infos(self):
         all_bootstrap_infos = []
@@ -3700,6 +3811,9 @@ class CommonKVReceiver(BaseKVReceiver):
         elapsed = time.time() - self.init_time
         if elapsed < self.kv_mgr.waiting_timeout:
             return None
+        if getattr(self.kv_mgr, "_eager_recompute_enabled", False):
+            self._eager_recompute_deadline = "Timed out waiting for transfer completion"
+            return KVPoll.WaitingForInput
         logger.warning_once(
             "Some requests fail to receive KV Cache transfer done signal after bootstrapping. "
             "If a greater mean TTFT is acceptable, you can 'export SGLANG_DISAGGREGATION_WAITING_TIMEOUT=600' (10 minutes) to relax the timeout condition. "
@@ -3797,7 +3911,7 @@ class CommonKVReceiver(BaseKVReceiver):
             force_arm or self.init_time is not None
         ):
             self._abort_generation = self.kv_mgr.register_deferred_abort_room(
-                self.bootstrap_room
+                self.bootstrap_room, self.bootstrap_addr, self._failures_seen
             )
         for bootstrap_info in self.bootstrap_infos:
             # Best-effort notification to prefill side that this request was aborted.

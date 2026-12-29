@@ -483,6 +483,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         here; only mooncake-side registrations / sockets are released.
         """
         self._stopped = True
+        if getattr(self, "_eager_recompute_enabled", False):
+            self._wake_eager_recompute_worker()
 
         # Stop the failed-session probe loop (PREFILL role) if running.
         probe_shutdown = getattr(self, "_failed_session_probe_shutdown", None)
@@ -3558,7 +3560,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         still running (freeBatchID refuses a busy batch and the handle is
         dropped), so a failed send may still be writing decode's pages; decode
         falls back to its release timeout instead."""
-        if self.enable_deferred_decode_kv_release:
+        if self.enable_deferred_decode_kv_release or getattr(
+            self, "_eager_recompute_enabled", False
+        ):
             self.poison_deferred_ack_room(room)
 
     def transfer_worker(
@@ -4077,9 +4081,388 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     f"Transfer thread failed because of {e}. Prefill instance with bootstrap_port={self.bootstrap_port} is dead."
                 )
 
+    def enable_eager_recompute(self) -> None:
+        """Startup only; native healthy request methods and frames are unchanged."""
+        from collections import deque
+
+        if getattr(self, "_eager_recompute_enabled", False):
+            return
+        self._eager_recompute_enabled = True
+        self._eager_recompute_tasks = deque()
+        self._eager_recompute_wakeup = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
+        self._eager_recompute_sends = {}
+        self._eager_recompute_receives = {}
+        worker = threading.Thread(target=self._eager_recompute_worker, daemon=True)
+        worker.start()
+        self._worker_threads.append(worker)
+
+    def submit_eager_recompute_work(self, callback, *args) -> None:
+        # CPython deque.append does not acquire a contended Python mutex or
+        # wait for the worker. No socket or device operation runs here.
+        self._eager_recompute_tasks.append((callback, args))
+        self._wake_eager_recompute_worker()
+
+    def _wake_eager_recompute_worker(self) -> None:
+        try:
+            os.write(self._eager_recompute_wakeup[1], b"1")
+        except BlockingIOError:
+            pass  # An unread wakeup already guarantees a worker pass.
+
+    def _eager_recompute_worker(self) -> None:
+        import select
+
+        bind_thread_to_device(self.kv_args.gpu_id)
+        while not self._stopped:
+            active = any(not record.get("bound") and not record.get("error") for record in list(self._eager_recompute_sends.values())) or any(not record.get("finished") and not record.get("error") for record in list(self._eager_recompute_receives.values()))
+            # No periodic wakeup or CPU work when no request has failed.
+            if not self._eager_recompute_tasks:
+                select.select([self._eager_recompute_wakeup[0]], [], [], 0.002 if active else None)
+            try:
+                os.read(self._eager_recompute_wakeup[0], 4096)
+            except BlockingIOError:
+                pass
+            while self._eager_recompute_tasks:
+                callback, args = self._eager_recompute_tasks.popleft()
+                try:
+                    callback(*args)
+                except Exception as exc:
+                    logger.exception("Eager recompute control failed; room remains quarantined")
+                    # Callbacks publish success last. An exception never
+                    # produces a drain or bound proof, and has no expiry path.
+                    for arg in args:
+                        if isinstance(arg, dict) and "new_room" in arg:
+                            arg.setdefault("error", str(exc))
+                            break
+                    else:
+                        room = args[0] if args and isinstance(args[0], int) else getattr(args[0], "bootstrap_room", None) if args else None
+                        record = self._eager_recompute_sends.get(room) or self._eager_recompute_receives.get(room)
+                        if record is not None:
+                            record.setdefault("error", str(exc))
+            for room, record in list(self._eager_recompute_sends.items()):
+                try:
+                    self._eager_advance_sender(room, record)
+                except Exception as exc:
+                    record.setdefault("error", str(exc))
+                    logger.exception("Eager sender remains quarantined for room %s", room)
+            for room, record in list(self._eager_recompute_receives.items()):
+                if record.get("begun") and not record.get("ready") and not record.get("error"):
+                    try:
+                        self._eager_advance_receiver(room, record)
+                    except Exception as exc:
+                        record.setdefault("error", str(exc))
+                        logger.exception("Eager receiver remains quarantined for room %s", room)
+
+        for fd in self._eager_recompute_wakeup:
+            os.close(fd)
+
+    def request_eager_recompute(self, old_room: int, new_room: int) -> bool:
+        if not getattr(self, "_eager_recompute_enabled", False):
+            return False
+        record = self._eager_recompute_sends.setdefault(old_room, {"new_room": new_room})
+        if record["new_room"] != new_room:
+            raise RuntimeError("conflicting eager recompute generations")
+        if not record.get("requested"):
+            record["requested"] = True
+            self._wake_eager_recompute_worker()
+        return True
+
+    def quarantine_eager_recompute_sender(self, sender, req) -> None:
+        # Called at the failure boundary, before asynchronous revocation can
+        # remove the room or a cached Success can release this source request.
+        sender._eager_recompute_request = req
+        poll = sender._poll_eager_revoked
+        sender.poll = poll
+        sender.poll_pp_consensus = poll
+        sender.poll_pp_release = poll
+        sender._poll_with_status = poll
+        sender.clear = sender._clear_eager_revoked
+
+    def revoke_eager_recompute(self, old_room: int, new_room: int) -> None:
+        self.submit_eager_recompute_work(self._eager_revoke_room, old_room, new_room)
+
+    def eager_recompute_bound(self, old_room: int, new_room: int) -> bool:
+        record = self._eager_recompute_sends.get(old_room)
+        return bool(record and record["new_room"] == new_room and record.get("bound"))
+
+    def install_eager_recompute_sender(self, old_room: int, new_room: int, sender) -> None:
+        """Scheduler thread, at the failure: the fresh room's sender exists
+        before this stage's DRAINED lets decode publish to it."""
+        record = self._eager_recompute_sends.setdefault(old_room, {"new_room": new_room})
+        if record["new_room"] != new_room:
+            raise RuntimeError("conflicting eager recompute generations")
+        record["new_sender"] = sender
+        record["sender_claimed"] = True
+        if old_room in self.failure_records:
+            # A native failure of the old room (a decode abort, a transfer
+            # error): decode releases it natively and never binds the fresh one.
+            self._mark_aborted_by_decode(new_room)
+
+    def eager_recompute_sender(self, old_room: int, new_room: int):
+        record = self._eager_recompute_sends.get(old_room)
+        if record is None or record["new_room"] != new_room:
+            return None
+        return record.pop("new_sender", None)
+
+    def eager_recompute_pending_rooms(self):
+        return tuple(room for room, record in self._eager_recompute_receives.items() if not record.get("finished"))
+
+    def _eager_revoke_room(self, room: int, new_room: int) -> None:
+        record = self._eager_recompute_sends.setdefault(room, {"new_room": new_room})
+        if record["new_room"] != new_room:
+            raise RuntimeError("conflicting eager recompute revocation")
+        if record.get("revoked"):
+            return
+        # Native update_status never promotes Failed. Retain that tombstone
+        # even against a metadata callback that entered before this revoke.
+        self._on_transfer_info_ready = self._eager_on_transfer_info_ready
+        with self._status_lock:
+            self.request_status[room] = KVPoll.Failed
+            sends = (self._send_records or {}).get(room)
+            if sends is not None:
+                sends.held = None
+        deferred = self.deferred_bootstrap
+        if deferred is not None:
+            with deferred.lock:
+                state = deferred.rooms.get(room)
+                if state is not None:
+                    record["old_sender"] = state.owner
+                    if state.owner is not None and hasattr(state.owner, "_eager_recompute_request"):
+                        self.quarantine_eager_recompute_sender(state.owner, state.owner._eager_recompute_request)
+                    record["targets"] = list(state.endpoints)
+                    record["required_destinations"] = state.fan_in
+        record["revoked"] = True
+
+    def _eager_on_transfer_info_ready(self, room: int) -> int:
+        if room in self._eager_recompute_sends:
+            return 0
+        return MooncakeKVManager._on_transfer_info_ready(self, room)
+
+    def _eager_sender_drained(self, room: int) -> bool:
+        # Failed synchronous Mooncake calls can lose a still-live DMA handle.
+        # Such rooms stay quarantined indefinitely, including all state/AUX.
+        return self._staging_outstanding.get(room, 0) <= 0 and room not in self._deferred_ack_poisoned_rooms
+
+    def _eager_send_control(self, tag, room, new_room, operation, targets, *fields):
+        if tag == ABORT_TAG:
+            # Preserve native ABORT's endpoint prefix for the deferred parser.
+            host, port = fields
+            parts = [tag, str(room).encode("ascii"), str(host).encode("ascii"), str(port).encode("ascii"), str(new_room).encode("ascii"), operation]
+        else:
+            parts = [tag, str(room).encode("ascii"), str(new_room).encode("ascii"), operation]
+            parts.extend(str(field).encode("ascii") for field in fields)
+        parts.append(b"EAGER_RECOMPUTE")
+        for host, port in targets:
+            na = NetworkAddress(host, port)
+            # The SAME cached FIFO socket used by AUX and CHUNK_READY. The
+            # receiver observing DRAINED has therefore handled earlier AUX.
+            self._send_multipart_locked(na.to_tcp(), parts, is_ipv6=na.is_ipv6)
+
+    def _eager_advance_sender(self, room: int, record) -> None:
+        if record.get("error") or record.get("bound"):
+            return
+        deferred = self.deferred_bootstrap
+        if deferred is not None:
+            with deferred.lock:
+                state = deferred.rooms.get(room)
+                if state is not None:
+                    record["old_sender"] = record.get("old_sender") or state.owner
+                    record["targets"] = list(state.endpoints)
+                    record["required_destinations"] = state.fan_in
+        targets = record.get("targets", ())
+        required = record.get("required_destinations", 0)
+        if record.get("requested") and required and len(targets) == required:
+            pending = [target for target in targets if target not in record.get("requested_targets", ())]
+            if pending:
+                self._eager_send_control(ABORT_ACK_TAG, room, record["new_room"], b"REQUEST", pending)
+                record.setdefault("requested_targets", set()).update(pending)
+        if not record.get("revoked"):
+            return
+        old = record.get("old_sender")
+        if old is None:
+            return
+        if not record.get("sender_claimed"):
+            return  # The scheduler opens the fresh room before any DRAINED.
+        if not self._eager_sender_drained(room):
+            return
+        pending = [target for target in record.get("drain_targets", ()) if target not in record.get("drain_sent", ())]
+        if pending:
+            self._eager_send_control(ABORT_ACK_TAG, room, record["new_room"], b"DRAINED", pending, self._prefill_unique_rank())
+            record.setdefault("drain_sent", set()).update(pending)
+        if required and len(targets) == required and set(targets) <= record.get("bound_targets", set()):
+            # Every destination supplied real drain proof before BOUND.
+            # Retire on this worker while retaining the native Failed tombstone.
+            self._eager_retire_sender(room, old)
+            record.pop("old_sender", None)
+            record["bound"] = True
+
+    def _eager_retire_sender(self, room: int, sender) -> None:
+        deferred = self.deferred_bootstrap
+        if deferred is not None:
+            with deferred.lock:
+                state = deferred.rooms.get(room)
+                if state is not None and state.owner is sender:
+                    state.owner = None
+                    state.concluded = False
+                    state.failed = True
+        sender._owns_bootstrap_room = False
+        sender._retire_sends()
+        self.req_to_decode_prefix_len.pop(room, None)
+        self.transfer_infos.pop(room, None)
+        with self.failure_lock:
+            self.failure_records.pop(room, None)
+        ctx = self._staging_ctx
+        if ctx is not None:
+            ctx.prefetched_rooms.discard(room)
+            for key in list(ctx.prefetch_requested):
+                if key[0] == room:
+                    ctx.prefetch_requested.discard(key)
+        # request_status[room] stays Failed forever. No native clear/timeout
+        # can reopen it while late metadata or queued producers still exist.
+
+    def _handle_eager_recompute_control(self, msg) -> bool:
+        if not getattr(self, "_eager_recompute_enabled", False):
+            logger.error("Eager recompute control received with capability disabled")
+            return True
+        room = int(msg[1])
+        if msg[0] == ABORT_TAG:
+            new_room, operation = int(msg[4]), msg[5]
+        else:
+            new_room, operation = int(msg[2]), msg[3]
+        if room == new_room:
+            raise ValueError("eager recompute requires a fresh bootstrap room")
+        if operation == b"REQUEST":
+            if room not in self.request_status:
+                # This rank already released the room natively; nothing to retry.
+                return True
+            records = self._eager_recompute_receives
+            record = records.setdefault(room, {"old_room": room, "new_room": new_room, "ready": False, "drained_ranks": set()})
+            if record["new_room"] != new_room:
+                raise RuntimeError("conflicting eager recompute request")
+            if record.get("finished"):
+                return True
+            self.apply_prefill_status = self._apply_eager_prefill_status
+            self._on_aux_data = self._eager_on_aux_data
+            self._handle_staging_req = self._eager_handle_staging_req
+            self.on_chunk_ready = self._eager_on_chunk_ready
+            callback = getattr(self, "on_eager_recompute_request", None)
+            if callback is not None:
+                callback()
+            # All old rank successes/failures are now ignored. The failed
+            # stage never sent Success, so the original token cannot commit.
+            self.prefill_response_tracker.pop(room, None)
+            # Preserve the native status until the scheduler installs its
+            # receiver-local retry poll; preallocation may be polling already.
+        elif operation == b"DRAINED":
+            record = self._eager_recompute_receives.get(room)
+            if record is not None and record["new_room"] == new_room:
+                record["drained_ranks"].add(int(msg[4]))
+        elif operation in (b"REVOKE", b"BOUND"):
+            target = (msg[2].decode("ascii"), int(msg[3]))
+            self._eager_revoke_room(room, new_room)
+            record = self._eager_recompute_sends[room]
+            record.setdefault("drain_targets" if operation == b"REVOKE" else "bound_targets", set()).add(target)
+        self._wake_eager_recompute_worker()
+        return True
+
+    def _eager_on_aux_data(self, aux):
+        if aux.room in self._eager_recompute_receives:
+            return
+        return MooncakeKVManager._on_aux_data(self, aux)
+
+    def _eager_handle_staging_req(self, req):
+        if req.room in self._eager_recompute_receives:
+            return
+        return StagingManagerMixin._handle_staging_req(self, req)
+
+    def _eager_on_chunk_ready(self, chunk):
+        if chunk.room in self._eager_recompute_receives:
+            return
+        return CommonKVManager.on_chunk_ready(self, chunk)
+
+    def _eager_begin_receive(self, record) -> None:
+        receiver = record["receiver"]
+        targets = [(info["rank_ip"], info["rank_port"]) for info in receiver.bootstrap_infos]
+        self._eager_send_control(ABORT_TAG, record["old_room"], record["new_room"], b"REVOKE", targets, self.local_ip, self.rank_port)
+
+    def _eager_advance_receiver(self, room: int, record) -> None:
+        if len(record["drained_ranks"]) < record["required_ranks"]:
+            return
+        handler = self._staging_handler
+        if handler is not None and not record.get("staging_cancelled"):
+            from collections import deque
+            with handler._staging_lifecycle:
+                token = handler._room_tokens.pop(room, None)
+                decode_req = handler._room_to_decode_req.pop(room, None)
+                receiver = handler._room_to_receiver.pop(room, None)
+                handler._writer_counts.pop(room, None)
+                handler._pending_scatters = deque(entry for entry in handler._pending_scatters if entry[1] != room)
+                record["scatter_token"] = token
+                record["scatter_request"] = decode_req
+                record["scatter_receiver"] = receiver
+            record["staging_cancelled"] = True
+        if handler is not None:
+            token = record.get("scatter_token")
+            with handler._staging_lifecycle:
+                if token is not None and handler._inflight_submits.get(token, 0):
+                    return
+            decode_req = record.get("scatter_request")
+            receiver = record.get("scatter_receiver")
+            if decode_req is not None:
+                if any(not event.query() for event, _ in decode_req._chunk_events):
+                    return
+                # Per-request events only. Never synchronize or flush the
+                # shared staging stream or a peer's pending scatter queue.
+                allocations = {alloc_id for _, alloc_id in decode_req._chunk_events}
+                if receiver is not None:
+                    for index, info in enumerate(receiver.chunk_staging_infos):
+                        if info[0] >= 0:
+                            allocations.add(info[0])
+                            receiver.chunk_staging_infos[index] = (-1, -1, 0, -1, 0)
+                for alloc_id in allocations:
+                    handler._free_and_send_watermark(alloc_id, decode_req)
+                decode_req._chunk_events.clear()
+            self._staging_ctx.room_receivers.pop(room, None)
+            self._staging_ctx.room_bootstrap.pop(room, None)
+        record["staging_detached"] = True
+        record["ready"] = True
+
+    def _eager_prepare_receiver(self, record) -> None:
+        old = record["receiver"]
+        fresh = type(old)(self, old.bootstrap_addr, record["new_room"])
+        fresh.init(record["prefill_dp_rank"])
+        if fresh.conclude_state == KVPoll.Failed:
+            raise RuntimeError("fresh eager receiver bootstrap failed; old destinations remain quarantined")
+        # The fresh room polls natively: its failure takes the native release,
+        # which waits for its own writers' proof before reusing destinations.
+        record["new_receiver"] = fresh
+
+    def _eager_retire_receiver(self, receiver) -> None:
+        room = receiver.bootstrap_room
+        self.request_status.pop(room, None)
+        self.required_prefill_response_num_table.pop(room, None)
+        self.prefill_response_tracker.pop(room, None)
+        self.addr_to_rooms_tracker[receiver.bootstrap_addr].discard(room)
+        # Native old metadata publication can re-register bootstrap bookkeeping
+        # after the drain. Binding waits for that publication before retiring.
+        if self._staging_ctx is not None:
+            self._staging_ctx.room_receivers.pop(room, None)
+            self._staging_ctx.room_bootstrap.pop(room, None)
+        record = self._eager_recompute_receives[room]
+        for name in ("receiver", "new_receiver", "scatter_request", "scatter_receiver", "scatter_token"):
+            record.pop(name, None)
+
+    def _eager_confirm_bound(self, receiver, old_room: int) -> None:
+        record = self._eager_recompute_receives[old_room]
+        if not record.get("ready") or receiver.bootstrap_room != record["new_room"]:
+            raise RuntimeError("fresh eager receiver bound without old writer proof")
+        targets = [(info["rank_ip"], info["rank_port"]) for info in receiver.bootstrap_infos]
+        self._eager_send_control(ABORT_TAG, old_room, receiver.bootstrap_room, b"BOUND", targets, self.local_ip, self.rank_port)
+
     def _handle_abort_notification(self, msg: List[bytes]) -> bool:
         if not msg or msg[0] != ABORT_TAG:
             return False
+        if msg[-1] == b"EAGER_RECOMPUTE":
+            return self._handle_eager_recompute_control(msg)
         notification = legacy.parse_abort(msg)
         if notification is not None:
             self._on_abort_notification(notification)
@@ -4094,6 +4477,13 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             self._handle_deferred_abort_notification(notification, room_active)
         else:
             self._handle_legacy_abort_notification(notification, room_active)
+        if getattr(self, "_eager_recompute_enabled", False):
+            record = self._eager_recompute_sends.get(room)
+            if record is not None and not record.get("bound"):
+                # Decode released the old room natively and never binds the
+                # fresh one; after the native marking above (see install).
+                record.setdefault("error", "decode released the room")
+                self._mark_aborted_by_decode(record["new_room"])
 
     def _handle_deferred_abort_notification(
         self, notification: AbortNotification, room_active: bool
@@ -4160,6 +4550,11 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         ValueError when it is to be dropped. Notes the
         version the sending decode rank speaks, which replies to it use."""
         if not has_wire_header(msg[0]):
+            if msg[0] == ABORT_TAG and msg[-1] == b"EAGER_RECOMPUTE":
+                # Eager recompute control (REVOKE/BOUND) rides a legacy ABORT
+                # frame; never parse it as a native abort.
+                self._handle_eager_recompute_control(msg)
+                return None
             body = mooncake_legacy.parse_to_prefill(msg)
             self._note_sender_wire_version(body, LEGACY_WIRE)
             return body
@@ -4200,6 +4595,11 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         ValueError when it is to be dropped."""
         if has_wire_header(msg[0]):
             return self._from_versioned_to_decode(self.wire_codec.decode(msg))
+        if msg[0] == ABORT_ACK_TAG and msg[-1] == b"EAGER_RECOMPUTE":
+            # Eager recompute control (REQUEST/DRAINED) rides a legacy
+            # ABORT_ACK frame; never parse it as a native ACK.
+            self._handle_eager_recompute_control(msg)
+            return None
         return mooncake_legacy.parse_to_decode(
             msg,
             accept_abort_ack=self.enable_deferred_decode_kv_release,
