@@ -1016,7 +1016,20 @@ class Envs:
     # ===================================================================
     # Staging buffer for heterogeneous TP KV transfer
     SGLANG_DISAGG_STAGING_BUFFER = EnvBool(False)
+    # prefill_complete beyond full-attention/DSA pools: SWA (target and DFLASH
+    # draft window), DFLASH draft ring, request rows and Mamba state, a prefill
+    # HiCache with an L3 storage backend or write-through, and staging buffers.
+    SGLANG_DISAGG_PREFILL_COMPLETE_HYBRID = EnvBool(False)
+    # Shortest-prefill-first on prefill: a request requeued after a failed KV load
+    # goes first in the waiting queue, in requeue order, instead of by its work.
+    SGLANG_DISAGG_PREFILL_RETRY_KEEPS_PLACE = EnvBool(False)
     SGLANG_DISAGG_STAGING_POOL_SIZE_MB = EnvInt(4096)
+    # PP prefill under prefill_complete: queue a parked request's send as soon as
+    # decode's transfer info arrives at each stage, instead of after the lagged
+    # cross-stage bootstrap poll in the scheduler loop. Declared for an external
+    # KV connector plugin (Atrium) that requires it to read 0; SGLang itself
+    # does not read it.
+    SGLANG_DISAGG_PP_EAGER_SEND = EnvBool(False)
     SGLANG_ENABLE_NIXL_KV_PACKING = EnvBool(False)
     SGLANG_NIXL_KV_PACK_BUFFER_SIZE_MB = EnvInt(64)
     # Queue incoming KV scatters between forwards; disabled by default.
@@ -2638,6 +2651,10 @@ class Envs:
     # "cuda" = the hand-written SM90 WGMMA kernel (bitwise identical to the
     # Triton two_dot variant, 1.16-1.38x faster across GLM/DS shapes).
     SGLANG_OPT_Q8KV8_QPREP_VARIANT = EnvStr("auto")
+
+    # Opt-in: an all-sliding DFlash draft keeps its KV in the target's SWA sub-pool,
+    # one row per target SWA slot, instead of one row per full-pool token.
+    SGLANG_DFLASH_DRAFT_KV_IN_TARGET_SWA = EnvBool(False)
 
     # ===================================================================
     # Muse Spark
