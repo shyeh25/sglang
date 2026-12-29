@@ -128,6 +128,10 @@ class KVArgs:
     draft_kv_ring_paged: bool = False
     # Per-rank KV heads of a paged draft KV ring; 0 without one.
     draft_kv_ring_head_num: int = 0
+    # The state entry holding a DFLASH draft window (dflash_draft_window.py),
+    # and the draft's KV heads over all attention TP ranks for head slicing.
+    draft_window_state_index: Optional[int] = None
+    draft_window_total_kv_heads: int = 0
     # for system dp
     system_dp_rank: int
     # Local Rust /route registry port; None on scheduler ranks without a listener.

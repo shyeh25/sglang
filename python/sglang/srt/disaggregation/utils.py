@@ -544,6 +544,7 @@ def check_state_wire(
                 "draft model and front rows, or a prefill keeping more."
             )
     from sglang.srt.disaggregation.base.conn import StateType
+    from sglang.srt.speculative.dflash_draft_window import DRAFT_WINDOW_WIRE_KEY
 
     ring_entries = [StateType.DRAFT_RING.value, StateType.REQUEST_ROW.value]
     for role, wire, other in (
@@ -556,6 +557,13 @@ def check_state_wire(
                 f"DFLASH draft KV ring ({wire[-2:]}). Each server resolves the "
                 f"ring on its own: set SGLANG_ENABLE_DFLASH_DRAFT_KV_RING=0 on the "
                 f"{role} server, or align the flags that turn the ring on."
+            )
+        if wire[:-1] == other and wire[-1][1] == DRAFT_WINDOW_WIRE_KEY:
+            raise RuntimeError(
+                f"PD state entry mismatch: only the {role} server keeps its DFLASH "
+                "draft KV in the target's SWA slots. Set "
+                "SGLANG_DFLASH_DRAFT_KV_IN_TARGET_SWA to the same value on both "
+                "servers, with the same draft model and draft attention backend."
             )
     raise RuntimeError(
         f"PD state entry mismatch: prefill server registers {prefill_wire}, but "
@@ -2050,7 +2058,9 @@ def setup_state_kv_args(
     A DFLASH corrector window's rows and floor, then a DFLASH draft KV ring's,
     go after the storage's entries: readers that zip against the storage's wire
     entries skip them, and the wire check and the checksum filter find them
-    there."""
+    there. So does a DFLASH draft window (`dflash_draft_window`), one SWA entry
+    on the target's SWA pages, last so a PP stage without the draft registers a
+    prefix of the stage that has it."""
     from sglang.srt.disaggregation.base.conn import StateType
     from sglang.srt.hardware_backend.npu.memory_pool_npu import NPUMLATokenToKVPool
     from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
@@ -2134,6 +2144,31 @@ def setup_state_kv_args(
         # A PP stage without the draft keeps empty slots and sends nothing for them.
         append_state_component(kv_args, StateType.DRAFT_RING, [], [], [])
         append_state_component(kv_args, StateType.REQUEST_ROW, [], [], [])
+    from sglang.srt.speculative.dflash_draft_window import (
+        DRAFT_WINDOW_WIRE_KEY,
+        draft_window_state_entry,
+        is_draft_window_pool,
+    )
+
+    kv_args.draft_window_state_index = None
+    kv_args.draft_window_total_kv_heads = 0
+    if is_draft_window_pool(draft_token_to_kv_pool):
+        ptrs, lens, item_lens, layer_ids = draft_window_state_entry(
+            draft_token_to_kv_pool, total_kv_layers=total_kv_layers
+        )
+        kv_args.draft_window_state_index = len(kv_args.state_types)
+        kv_args.draft_window_total_kv_heads = (
+            draft_token_to_kv_pool.dflash_draft_window_total_kv_heads
+        )
+        append_state_component(
+            kv_args,
+            StateType.SWA,
+            ptrs,
+            lens,
+            item_lens,
+            layer_ids=layer_ids,
+            wire_key=DRAFT_WINDOW_WIRE_KEY,
+        )
     # A window entry without a sub-pool (a static pool's, the draft window on its
     # pages) carries the static window's tail.
     from sglang.srt.mem_cache.base_swa_memory_pool import BaseSWAKVPool
