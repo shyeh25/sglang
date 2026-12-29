@@ -75,6 +75,9 @@ WAITING_QUEUE_PREFIX_MATCH_MAX = 128
 
 # Bound the walk cost using scheduling passes, which agree across TP ranks.
 WAITING_PREFIX_REFRESH_INTERVAL = 32
+# SGLANG_PP_EXECUTOR_MODE: ranking-refresh matches per iteration besides the new
+# arrivals (0: every waiting request).
+_PP_EX_REFRESH_BUDGET = int(os.environ.get("SGLANG_PP_EX_REFRESH_BUDGET", "8") or 0)
 
 
 def _put_void_retries_first(waiting_queue: List[Req], void_retries: Sequence[Req]) -> None:
@@ -90,6 +93,11 @@ def _put_void_retries_first(waiting_queue: List[Req], void_retries: Sequence[Req
 class SchedulePlanner:
     """Plans each scheduling pass: ranks the waiting queue under the configured
     policy, matches prefixes for it, and bounds the resumed chunked request."""
+
+    # PP executor (pp_schedule_replay): ranking matches run post-launch on every
+    # stage (pp_replay_match), never at ranking time.
+    _pp_ex_active = False
+    _pp_ex_pass = 0
 
     def __init__(
         self,
@@ -459,6 +467,8 @@ class SchedulePlanner:
         waiting_queue: List[Req],
         leader_key: Optional[Callable[[Req], float | tuple[int, float]]] = None,
     ) -> Set[int]:
+        if self._pp_ex_active:
+            return self._pp_ex_compute_prefix_matches(waiting_queue, leader_key)
         temporary_deprioritized: Set[int] = set()
         self._in_batch_prefix_tree.reset()
 
@@ -493,6 +503,73 @@ class SchedulePlanner:
                 temporary_deprioritized.add(r.rid)
             else:
                 # Insert with a dummy value; only the keys are matched.
+                self._in_batch_prefix_tree.insert(
+                    InsertParams(
+                        key=key,
+                        value=torch.empty(len(key_ids), dtype=torch.bool),
+                    )
+                )
+        return temporary_deprioritized
+
+    def pp_replay_match(self, waiting_queue: List[Req]) -> None:
+        """PP executor: the tree-mutating part of the ranking match, run at the
+        same point on every PP stage after the launch. Every never-matched
+        request, plus at most SGLANG_PP_EX_REFRESH_BUDGET others by staleness
+        (oldest first, queue order on ties): a pure function of the queue and
+        the pass counters, so every stage picks the same requests."""
+        cur = self._pp_ex_pass = self._pp_ex_pass + 1
+        new = [r for r in waiting_queue if getattr(r, "_spf_last_match_pass", None) is None]
+        if _PP_EX_REFRESH_BUDGET > 0:
+            old = [
+                (r._spf_last_match_pass, i, r)
+                for i, r in enumerate(waiting_queue)
+                if getattr(r, "_spf_last_match_pass", None) is not None
+            ]
+            old.sort(key=lambda x: (x[0], x[1]))
+            picked = new + [x[2] for x in old[: max(0, _PP_EX_REFRESH_BUDGET - len(new))]]
+        else:
+            picked = waiting_queue
+        for r in picked:
+            # A plain match (the linker probed each time), as the native
+            # ranking match of the executor's source tree.
+            match_kv_cache(r, self.tree_cache, r.origin_input_ids + r.output_ids)
+            r._spf_last_match_pass = cur
+
+    def _pp_ex_compute_prefix_matches(
+        self,
+        waiting_queue: List[Req],
+        leader_key: Optional[Callable[[Req], float | tuple[int, float]]] = None,
+    ) -> Set[int]:
+        """_compute_prefix_matches in PP executor mode (stage 0): no match; each
+        request keeps the one of the last refresh. Same in-batch prefix dedupe."""
+        temporary_deprioritized: Set[int] = set()
+        self._in_batch_prefix_tree.reset()
+        candidates = []
+        for r in waiting_queue:
+            if r.prefix_len <= IN_BATCH_PREFIX_CACHING_CHECK_THRESHOLD:
+                threshold = IN_BATCH_PREFIX_CACHING_DEPRIORITIZE_THRESHOLD
+                if is_mm_page_proof_namespace(r.cache_salt):
+                    threshold = ceil_align(threshold, self.tree_cache.page_size)
+                key_ids = (r.origin_input_ids[:threshold] + r.output_ids[:threshold])[
+                    :threshold
+                ]
+                candidates.append((r, key_ids, threshold))
+
+        if leader_key is not None:
+            candidates.sort(key=lambda c: leader_key(c[0]))
+
+        for r, key_ids, threshold in candidates:
+            key = RadixKey.from_req(r, key_ids)
+            match_result = self._in_batch_prefix_tree.match_prefix(
+                MatchPrefixParams(key=key)
+            )
+            if envs.SGLANG_RADIX_FORCE_MISS.get():
+                match_result = zero_match_result(
+                    self._in_batch_prefix_tree, match_result, extra_key=r.extra_key
+                )
+            if match_result.device_prefix_len >= threshold:
+                temporary_deprioritized.add(r.rid)
+            else:
                 self._in_batch_prefix_tree.insert(
                     InsertParams(
                         key=key,

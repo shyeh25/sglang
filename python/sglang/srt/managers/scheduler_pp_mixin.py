@@ -192,6 +192,10 @@ class PPBatchMetadata:
 
 class SchedulerPPMixin:
     _pp_flush_probe = False
+    # Set by event_loop_pp_disagg_prefill: SGLANG_PP_SHM_HANDOFF's rings, and the
+    # schedule replay of SGLANG_PP_EXECUTOR_MODE (get_new_batch_prefill reads it).
+    _pp_shm_handoff = None
+    _pp_replay = None
     _pp_checkpoint_step: Optional[CheckpointReqType] = None
 
     # Gated PP+spec relay flow. Class-level default so schedulers that never
@@ -497,6 +501,17 @@ class SchedulerPPMixin:
         ====================================================================
         """
         self.init_pp_loop_state()
+        # SGLANG_PP_SHM_HANDOFF: same-node shm rings replace the gloo pyobj /
+        # tensor-dict metadata transport between adjacent PP ranks.
+        from sglang.srt.managers.pp_shm_handoff import maybe_install_pp_shm_handoff
+
+        self._pp_shm_handoff = maybe_install_pp_shm_handoff(self)
+        # SGLANG_PP_EXECUTOR_MODE: launch-first loop (pp_executor.py); it does
+        # not run the early send below.
+        from sglang.srt.managers.pp_executor import maybe_run_pp_executor_loop
+
+        if maybe_run_pp_executor_loop(self):
+            return
 
         # All stages or none: results hold their checkpoint frees alike, even
         # when stages have different settings or unsupported layouts.

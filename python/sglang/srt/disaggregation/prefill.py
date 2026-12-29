@@ -293,6 +293,46 @@ def _rows_on_device(payload):
     return payload
 
 
+def _sends_host_indices(sender) -> bool:
+    # The schedule stream may wait on the in-flight forward. A sender that takes
+    # host-tensor indices waits on their copy's event itself. CP and shard
+    # filtering read the indices on the scheduler before that wait, so those
+    # paths need a completed host copy even with CP-TP group sharing, unless
+    # the sender filters a shard's indices itself once they land.
+    return getattr(sender, "supports_host_tensor_indices", False) and (
+        getattr(sender, "filters_shard_indices_after_copy", False)
+        if sender.kv_mgr.kv_shard_size > 1
+        else not (
+            sender.kv_mgr.enable_all_cp_ranks_for_transfer
+            and not get_parallel().enable_dsa_cache_layer_split
+        )
+    )
+
+
+def _page_indices_of(kv_indices: torch.Tensor, page_size: int, host_indices: bool):
+    """The pages a send takes, and the same pages for the page-move ledger (the
+    device pages, while a host copy is in flight)."""
+    if not host_indices:
+        pages = kv_to_page_indices(kv_indices, page_size)
+        return pages, pages
+    pages = kv_indices[::page_size] // page_size
+    return async_d2h(pages), pages
+
+
+class _LaunchCopy:
+    """What a request's last send reads, copied to the host before the forward
+    of its last chunk was launched (MSPARK_PP_RESULT_ON_ARRIVAL). Only the
+    result of that batch uses it, and only if the send's start, grid base and
+    end are ``key[:3]`` and no insert rebound the row since (``key[3]``)."""
+
+    __slots__ = ("event", "key", "ledger_pages", "ledger_states", "pages", "states")
+
+
+# Last sends that had a launch copy: used it / re-read after a rebinding insert /
+# re-read for another reason (start, base or end moved).
+launch_copy_counts = [0, 0, 0]
+
+
 def max_bootstrap_input_len(*, capacity: int, page_size: int, shard_size: int) -> int:
     """Bootstrap prompt limit: the longest prompt admission can ever fit on an
     empty pool. Nothing downstream drops a longer one; it would wait at the
@@ -2335,28 +2375,17 @@ class SchedulerDisaggregationPrefillMixin:
             return
 
         sender = req.disagg_kv_sender
-        # The schedule stream may wait on the in-flight forward. A sender that takes
-        # host-tensor indices waits on their copy's event itself. CP and shard
-        # filtering read the indices on the scheduler before that wait, so those
-        # paths need a completed host copy even with CP-TP group sharing, unless
-        # the sender filters a shard's indices itself once they land.
-        host_indices = getattr(sender, "supports_host_tensor_indices", False) and (
-            getattr(sender, "filters_shard_indices_after_copy", False)
-            if sender.kv_mgr.kv_shard_size > 1
-            else not (
-                sender.kv_mgr.enable_all_cp_ranks_for_transfer
-                and not get_parallel().enable_dsa_cache_layer_split
+        host_indices = _sends_host_indices(sender)
+        copy = req.kv_launch_copy
+        if copy is not None:
+            missed = (
+                2
+                if copy.key[:3] != (start_idx, req.disagg_decode_prefix_len, end_idx)
+                else int(copy.key[3] != req.kv.rebinds)
             )
-        )
-
-        def page_indices_of(kv_indices: torch.Tensor):
-            """The pages a send takes, and the same pages for the page-move
-            ledger (the device pages, while a host copy is in flight)."""
-            if not host_indices:
-                pages = kv_to_page_indices(kv_indices, page_size)
-                return pages, pages
-            pages = kv_indices[::page_size] // page_size
-            return async_d2h(pages), pages
+            launch_copy_counts[missed] += 1
+            if missed:
+                copy = None
 
         def state_page_indices(kv_indices: torch.Tensor):
             if not host_indices:
@@ -2408,21 +2437,9 @@ class SchedulerDisaggregationPrefillMixin:
                 return [_DeviceRows(slot) if host_indices else slot.cpu().numpy()]
 
             def _swa_payload(sub_pool=None):
-                storage = kv_storage_of(
-                    self.req_to_token_pool, self.token_to_kv_pool_allocator
+                return self._window_rows(
+                    req, sub_pool, req.disagg_decode_prefix_len, seq_len, host_indices
                 )
-                if sub_pool is None:
-                    sub_pool = window_sub_pool_of(self.token_to_kv_pool_allocator)
-                # The whole tail the decode keeps, readers reaching further
-                # back than the window included.
-                resume = storage.resume_units(
-                    sub_pool,
-                    req,
-                    token_start=req.disagg_decode_prefix_len,
-                    token_boundary=seq_len,
-                )
-                units = resume.unit_ids
-                return _DeviceRows(units) if host_indices else units.cpu().numpy()
 
             def _full_kv_pages_payload():
                 kv_indices_full = self.req_to_token_pool.req_to_token[
@@ -2545,18 +2562,21 @@ class SchedulerDisaggregationPrefillMixin:
                         prefix_len=req.disagg_decode_prefix_len,
                     )
                 )
-            state_indices = state_indices_per_entry(
-                self.disagg_prefill_bootstrap_queue.kv_manager.kv_args,
-                state_types,
-                payloads,
-                _swa_payload,
-            )
-            # State rides the last segment's send, whose indices_event is
-            # recorded behind these copies on the same stream. The host
-            # arrays fill only then, so the page-move ledger takes the device
-            # ids instead.
-            ledger_state_indices = [_rows_on_device(p) for p in state_indices]
-            state_indices = [_rows_on_host(p) for p in state_indices]
+            if copy is not None:
+                state_indices, ledger_state_indices = copy.states, copy.ledger_states
+            else:
+                state_indices = state_indices_per_entry(
+                    self.disagg_prefill_bootstrap_queue.kv_manager.kv_args,
+                    state_types,
+                    payloads,
+                    _swa_payload,
+                )
+                # State rides the last segment's send, whose indices_event is
+                # recorded behind these copies on the same stream. The host
+                # arrays fill only then, so the page-move ledger takes the
+                # device ids instead.
+                ledger_state_indices = [_rows_on_device(p) for p in state_indices]
+                state_indices = [_rows_on_host(p) for p in state_indices]
 
         if self.enable_staging:
             # One sender.send per grid slot; the sender's cumulative page
@@ -2573,25 +2593,37 @@ class SchedulerDisaggregationPrefillMixin:
 
         for seg_start, seg_end in segments:
             is_final_segment = seg_end == end_idx
-            raw_kv_indices = self.req_to_token_pool.req_to_token[
-                req.kv.req_pool_idx, seg_start:seg_end
-            ]
-            # Unified memory: req_to_token holds VIRTUAL ids; the transfer needs
-            # physical ones. Per segment, since each is its own gather.
-            if is_cp_sharded_padded():
-                raw_kv_indices = get_cp_sharded_padded_cache_transfer_indices(
-                    raw_kv_indices
+            if copy is not None:
+                # Grid boundaries are whole pages past the copy's start.
+                first = (seg_start - start_idx) // page_size
+                pages = slice(
+                    first, first + kv_to_page_num(seg_end - seg_start, page_size)
                 )
-            kv_indices = (
-                self.token_to_kv_pool_allocator.translate_kv_indices_for_transfer(
-                    raw_kv_indices
+                page_indices = copy.pages[pages]
+                ledger_page_indices = copy.ledger_pages[pages]
+                indices_event = copy.event
+            else:
+                raw_kv_indices = self.req_to_token_pool.req_to_token[
+                    req.kv.req_pool_idx, seg_start:seg_end
+                ]
+                # Unified memory: req_to_token holds VIRTUAL ids; the transfer
+                # needs physical ones. Per segment, since each is its own gather.
+                if is_cp_sharded_padded():
+                    raw_kv_indices = get_cp_sharded_padded_cache_transfer_indices(
+                        raw_kv_indices
+                    )
+                kv_indices = (
+                    self.token_to_kv_pool_allocator.translate_kv_indices_for_transfer(
+                        raw_kv_indices
+                    )
                 )
-            )
-            page_indices, ledger_page_indices = page_indices_of(kv_indices)
-            indices_event = None
-            if host_indices:
-                indices_event = self.device_module.Event()
-                indices_event.record(self.device_module.current_stream())
+                page_indices, ledger_page_indices = _page_indices_of(
+                    kv_indices, page_size, host_indices
+                )
+                indices_event = None
+                if host_indices:
+                    indices_event = self.device_module.Event()
+                    indices_event.record(self.device_module.current_stream())
             segment_is_last = last and is_final_segment
             # The last send goes out even when empty: it carries the metadata
             # and state, and the sender concludes on it.
@@ -2827,6 +2859,83 @@ class SchedulerDisaggregationPrefillMixin:
         kv_storage_of(
             self.req_to_token_pool, self.token_to_kv_pool_allocator
         ).release_row(held)
+
+    def _window_rows(
+        self: Scheduler,
+        req: Req,
+        sub_pool: Optional[str],
+        token_start: int,
+        seq_len: int,
+        host_indices: bool,
+    ):
+        storage = kv_storage_of(self.req_to_token_pool, self.token_to_kv_pool_allocator)
+        if sub_pool is None:
+            sub_pool = window_sub_pool_of(self.token_to_kv_pool_allocator)
+        # The whole tail the decode keeps, readers reaching further back than
+        # the window included.
+        resume = storage.resume_units(
+            sub_pool, req, token_start=token_start, token_boundary=seq_len
+        )
+        units = resume.unit_ids
+        return _DeviceRows(units) if host_indices else units.cpu().numpy()
+
+    def copy_last_sends_at_launch(self: Scheduler, batch: ScheduleBatch) -> list:
+        """Before the forward of ``batch`` is launched, copy to the host what the
+        last send of each request finishing in it reads, if that send's range is
+        known now (a parked request's held send, or a bootstrapped one's). The
+        forward reads the same rows, so they are final unless an insert rebinds
+        them; ``_send_kv`` checks that. Returns (request, copy) pairs."""
+        kv_manager = self.disagg_prefill_bootstrap_queue.kv_manager
+        state_types = kv_manager.kv_args.state_types
+        if not (
+            self.kv_checksum_computer is None
+            and not is_cp_sharded_padded()
+            and self._can_send_kv_on_transfer_info()
+            and all(st == StateType.SWA for st in state_types)
+        ):
+            return []
+        prefill_complete = (
+            get_disagg().disaggregation_decode_allocation_policy == "prefill_complete"
+        )
+        page_size = self.token_to_kv_pool_allocator.page_size
+        copies = []
+        for req in batch.reqs:
+            if req is batch.chunked_req or not _sends_host_indices(
+                req.disagg_kv_sender
+            ):
+                continue
+            if not req.pending_bootstrap:
+                start, base = req.start_send_idx, req.disagg_decode_prefix_len
+            elif prefill_complete:
+                start = base = 0  # send_kv_on_transfer_info's init_sender(req, 0)
+            else:
+                continue
+            end = min(req.extend_end, len(req.origin_input_ids))
+            copy = _LaunchCopy()
+            copy.key = (start, base, end, req.kv.rebinds)
+            copy.pages, copy.ledger_pages = _page_indices_of(
+                self.token_to_kv_pool_allocator.translate_kv_indices_for_transfer(
+                    self.req_to_token_pool.req_to_token[req.kv.req_pool_idx, start:end]
+                ),
+                page_size,
+                True,
+            )
+
+            def rows(sub_pool=None, req=req, end=end, base=base):
+                return self._window_rows(req, sub_pool, base, end, True)
+
+            states = state_indices_per_entry(
+                kv_manager.kv_args, state_types, {StateType.SWA: rows}, rows
+            )
+            copy.ledger_states = [_rows_on_device(p) for p in states]
+            copy.states = [_rows_on_host(p) for p in states]
+            copies.append((req, copy))
+        if copies:
+            event = self.device_module.Event()
+            event.record(self.device_module.current_stream())
+            for _, copy in copies:
+                copy.event = event
+        return copies
 
     def optimistic_release_and_requeue(self: Scheduler, req: Req) -> None:
         """Release KV cache and requeue an optimistic prefill request."""

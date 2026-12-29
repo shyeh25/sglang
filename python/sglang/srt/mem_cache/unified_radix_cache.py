@@ -1984,6 +1984,8 @@ class UnifiedRadixCache(BasePrefixCache):
                     req=req, is_finished=is_finished, insert_params=cleanup_params
                 )
             return
+        if result.prefix_len > insert_params.prev_prefix_len:
+            req.kv.rebinds += 1
         req.kv.record_insert(page_aligned_len)
         last_node = result.last_device_node
 

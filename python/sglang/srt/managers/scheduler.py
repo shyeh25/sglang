@@ -5268,10 +5268,15 @@ class Scheduler(
                 **coalesce_inputs,
             )
 
+        pp_replay = self._pp_replay
+        if pp_replay is not None:
+            pp_replay.before_schedule(self)
         ret, running_batch = self._get_new_batch_prefill_raw(
             prefill_delayer_single_pass=prefill_delayer_single_pass,
             running_batch=running_batch,
         )
+        if pp_replay is not None:
+            pp_replay.after_schedule(self, ret)
 
         if self.prefill_delayer:
             observed_prefill_bs = prefill_delayer_single_pass.finalize(
@@ -5430,8 +5435,12 @@ class Scheduler(
         self._ack_waiting_health_checks()
         # Get priority queue
         self.schedule_planner.poll_storage_prefetches(self.waiting_queue)
+        # The PP executor's stage 0 ranks; later stages adopt its order.
+        calc_priority = self.schedule_planner.calc_priority
+        if self._pp_replay is not None:
+            calc_priority = partial(self._pp_replay.calc_priority, self)
         self.waiting_queue.reorder(
-            self.schedule_planner.calc_priority(
+            calc_priority(
                 self.waiting_queue,
                 running_batch.reqs,
                 processed_tokens=self.processed_tokens_counter,

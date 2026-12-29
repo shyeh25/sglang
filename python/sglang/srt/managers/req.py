@@ -158,6 +158,9 @@ class ReqKvInfo:
     # This request already inserted [0, here) into the tree; later inserts count
     # a hit only on the nodes past it, so a request counts each node once.
     cache_inserted_len: int = 0
+    # Inserts whose tree match reached past the protected prefix: each may
+    # have rebound row slots to tree pages and freed the request's own.
+    rebinds: int = 0
     kv_committed_len: int = 0  # KV content committed up to here, <= kv_allocated_len
     kv_allocated_len: int = 0
 
@@ -778,6 +781,9 @@ class Req(ReqDllmMixin):
         # Its last KV send is with the KV manager, queued when decode's transfer
         # info arrives.
         self.kv_sent_on_transfer_info = False
+        # Pages and state rows of the last send, copied at the launch of the
+        # batch whose result is being processed (MSPARK_PP_RESULT_ON_ARRIVAL).
+        self.kv_launch_copy = None
         # Number of optimistic prefill forward passes started. preserved across retracts.
         self.prefill_attempt_count = 0
 
