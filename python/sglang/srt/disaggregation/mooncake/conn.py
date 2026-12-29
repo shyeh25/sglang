@@ -4876,8 +4876,14 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         # requests with the same dst_sessions will be added into the same
         # queue, which enables early abort with failed sessions.
         dst_infos = self.transfer_infos[kv_chunk.room].keys()
-        session_port_sum = sum(int(session.rsplit(":", 1)[1]) for session in dst_infos)
-        shard_idx = session_port_sum % len(self.transfer_queues)
+        if envs.SGLANG_DISAGG_SHARD_BY_ROOM.get():
+            # One room stays on one queue, so its chunks keep their order.
+            shard_idx = kv_chunk.room % len(self.transfer_queues)
+        else:
+            session_port_sum = sum(
+                int(session.rsplit(":", 1)[1]) for session in dst_infos
+            )
+            shard_idx = session_port_sum % len(self.transfer_queues)
         self.transfer_queues[shard_idx].put(kv_chunk)
 
     def get_session_id(self):

@@ -883,6 +883,10 @@ class Envs:
     SGLANG_DISAGGREGATION_NIXL_BACKEND = EnvStr("UCX")
     SGLANG_DISAGGREGATION_NIXL_BACKEND_PARAMS = EnvStr("{}")
     SGLANG_DISAGG_PREFILL_EARLY_SEND_CACHED_PREFIX = EnvBool(True)
+    # Shard prefill KV sends across transfer queues by bootstrap room instead of
+    # by destination session ports. With one decode instance every room has the
+    # same destinations, so session sharding puts all sends on one worker.
+    SGLANG_DISAGG_SHARD_BY_ROOM = EnvBool(False)
     # PP PD prefill (Mooncake): each stage sends a request's last KV chunk when its
     # forward ends; only the last stage, which samples the first token, sends the aux.
     # Set to 0 to disable; layouts outside the verified set keep the regular path.
